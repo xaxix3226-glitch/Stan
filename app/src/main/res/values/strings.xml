@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Stan</string>
+    <string name="widget_name">Stan Quick Enter</string>
+    <string name="widget_description">Quick enter button to open Stan and check screenshot/screen recording monitor status.</string>
+</resources>
