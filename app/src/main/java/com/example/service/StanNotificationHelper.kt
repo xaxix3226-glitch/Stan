@@ -21,7 +21,8 @@ import com.example.ui.components.loadSmallMediaThumbnail
 
 object StanNotificationHelper {
 
-    const val CHANNEL_MONITORING_ID = "stan_monitoring_channel"
+    const val LEGACY_CHANNEL_MONITORING_ID = "stan_monitoring_channel"
+    const val CHANNEL_MONITORING_ID = "stan_monitoring_status_v2"
     const val CHANNEL_DECISIONS_ID = "stan_screenshot_decisions_v3"
     const val CHANNEL_DELETIONS_ID = "stan_deletion_confirmations"
     const val CHANNEL_DAILY_DIGEST_ID = "stan_daily_digest"
@@ -50,14 +51,26 @@ object StanNotificationHelper {
             val notificationManager =
                 context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
-            // Low-priority channel for persistent monitoring foreground service
+            // Delete legacy monitoring channel created with IMPORTANCE_LOW in older versions
+            try {
+                if (notificationManager.getNotificationChannel(LEGACY_CHANNEL_MONITORING_ID) != null) {
+                    notificationManager.deleteNotificationChannel(LEGACY_CHANNEL_MONITORING_ID)
+                }
+            } catch (_: Exception) {
+            }
+
+            // Dedicated silent minimum-importance channel for persistent monitoring status
             val monitoringChannel = NotificationChannel(
                 CHANNEL_MONITORING_ID,
-                "Stan Monitoring Service",
-                NotificationManager.IMPORTANCE_LOW
+                "Monitoring status",
+                NotificationManager.IMPORTANCE_MIN
             ).apply {
-                description = "Shows Stan's active background screenshot monitoring status"
+                description = "Required status notification while Stan watches for screenshots. Safe to turn off here."
                 setShowBadge(false)
+                enableVibration(false)
+                enableLights(false)
+                setSound(null, null)
+                lockscreenVisibility = Notification.VISIBILITY_SECRET
             }
 
             // High-priority channel for detected screenshot decision alerts (heads-up when overlay is not granted)
@@ -121,12 +134,15 @@ object StanNotificationHelper {
         }
 
         return NotificationCompat.Builder(context, CHANNEL_MONITORING_ID)
-            .setContentTitle("Stan Screenshot Manager")
+            .setContentTitle("Stan")
             .setContentText(text)
             .setSmallIcon(R.drawable.stan_app_icon)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setSilent(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .build()
     }
@@ -182,7 +198,7 @@ object StanNotificationHelper {
 
         val prefs = StanPreferences(context)
         val firstThreeMain = prefs.getMainPresets().take(3)
-        val isHidden = prefs.isPrivacyModeEnabled()
+        val isHidden = prefs.isPrivacyModeEnabled() || com.example.security.PinLockManager.isPinEnabled(context)
 
         // Only load a small image thumbnail when previews are NOT hidden AND capture is NOT a video
         val thumbnailBitmap: Bitmap? = if (!isHidden && !record.isVideo) {
@@ -273,7 +289,7 @@ object StanNotificationHelper {
         val title = if (count == 1) "1 screenshot ready for deletion" else "$count screenshots ready for deletion"
         val text = "Timer expired. Tap to confirm deletion and reclaim device storage."
 
-        val isHidden = StanPreferences(context).isPrivacyModeEnabled()
+        val isHidden = StanPreferences(context).isPrivacyModeEnabled() || com.example.security.PinLockManager.isPinEnabled(context)
         val builder = NotificationCompat.Builder(context, CHANNEL_DELETIONS_ID)
             .setContentTitle(title)
             .setContentText(text)

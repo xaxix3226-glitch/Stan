@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.view.Gravity
+import android.view.WindowInsets
 import android.view.WindowManager
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -27,11 +28,13 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.example.data.RetentionType
 import com.example.data.ScreenshotRecord
 import com.example.data.ScreenshotStatus
 import com.example.data.StanDatabase
 import com.example.data.StanPreferences
 import com.example.detection.StanLogger
+import com.example.detection.StanScanRunner
 import com.example.service.NotificationActionReceiver
 import com.example.service.StanNotificationHelper
 import com.example.ui.components.QuickDecisionPopupContent
@@ -45,6 +48,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class OverlayLifecycleOwner : LifecycleOwner, ViewModelStoreOwner, SavedStateRegistryOwner {
     private val lifecycleRegistry = LifecycleRegistry(this)
@@ -61,12 +67,16 @@ class OverlayLifecycleOwner : LifecycleOwner, ViewModelStoreOwner, SavedStateReg
     }
 
     fun onResume() {
-        lifecycleRegistry.currentState = Lifecycle.State.RESUMED
+        if (lifecycleRegistry.currentState != Lifecycle.State.DESTROYED) {
+            lifecycleRegistry.currentState = Lifecycle.State.RESUMED
+        }
     }
 
     fun onDestroy() {
-        lifecycleRegistry.currentState = Lifecycle.State.DESTROYED
-        store.clear()
+        if (lifecycleRegistry.currentState != Lifecycle.State.DESTROYED) {
+            lifecycleRegistry.currentState = Lifecycle.State.DESTROYED
+            store.clear()
+        }
     }
 }
 
@@ -82,11 +92,49 @@ object QuickDecisionOverlayManager {
     private var windowManager: WindowManager? = null
     private var composeView: ComposeView? = null
     private var lifecycleOwner: OverlayLifecycleOwner? = null
+    private val primedRecord = AtomicReference<ScreenshotRecord?>(null)
+    @Volatile
+    private var lastCardWidthPx: Int = 0
+    @Volatile
+    private var lastCardHeightPx: Int = 0
     @Volatile
     private var isShowing = false
 
     private val _isOverlayShowingFlow = MutableStateFlow(false)
     val isOverlayShowingFlow: StateFlow<Boolean> = _isOverlayShowingFlow.asStateFlow()
+
+    /**
+     * Caches a freshly inserted record so the overlay draws on its first frame
+     * without paying for an extra Room lookup on the critical path.
+     */
+    fun primeRecord(record: ScreenshotRecord) {
+        if (record.id > 0L && record.status == ScreenshotStatus.WAITING_FOR_USER) {
+            primedRecord.set(record)
+        }
+    }
+
+    /**
+     * Pre-creates WindowManager, OverlayLifecycleOwner, and ComposeView when monitoring starts
+     * so showing the live screenshot pop-up is just adding the pre-built view to the window.
+     */
+    fun preWarm(context: Context) {
+        val appContext = context.applicationContext
+        runOnMainSerialized {
+            if (isShowing || composeView != null) {
+                return@runOnMainSerialized
+            }
+            if (!canDrawOverlaysSafe(appContext)) {
+                return@runOnMainSerialized
+            }
+            try {
+                createOverlayObjectsOnMainThread(appContext)
+                StanLogger.d(TAG, "Overlay WindowManager & ComposeView pre-warmed")
+            } catch (e: Exception) {
+                StanLogger.w(TAG, "Overlay pre-warm failed: ${e.message}")
+                cleanupObjectsOnMainThread("prewarm_failed")
+            }
+        }
+    }
 
     fun show(context: Context, reason: String = "requested") {
         val appContext = context.applicationContext
@@ -112,7 +160,6 @@ object QuickDecisionOverlayManager {
         }
         runOnMainSerialized {
             if (seq != operationSeq.get()) {
-                // If another dismiss ran right after us, let that newer one win; if a show ran, skip.
                 return@runOnMainSerialized
             }
             removeViewOnMainThread(reason)
@@ -160,9 +207,12 @@ object QuickDecisionOverlayManager {
             DecisionQueueManager.isEmpty() -> "main_resume_empty_queue"
             else -> "main_resume"
         }
-        if (isShowing || composeView != null || !overlayAllowed) {
+        // Keep detached pre-warmed view intact when permission is granted and nothing is showing.
+        if (isShowing || !overlayAllowed) {
             DecisionQueueManager.clearQueue()
             forceDismiss(appContext, reason)
+        } else if (composeView == null && overlayAllowed && StanPreferences(appContext).isMonitoringEnabled()) {
+            preWarm(appContext)
         }
     }
 
@@ -179,6 +229,250 @@ object QuickDecisionOverlayManager {
             Settings.canDrawOverlays(context)
         } catch (_: Exception) {
             false
+        }
+    }
+
+    private fun createOverlayObjectsOnMainThread(context: Context) {
+        if (windowManager == null) {
+            windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        }
+        val owner = OverlayLifecycleOwner()
+        lifecycleOwner = owner
+
+        composeView = ComposeView(context).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
+            setViewTreeLifecycleOwner(owner)
+            setViewTreeSavedStateRegistryOwner(owner)
+            setViewTreeViewModelStoreOwner(owner)
+
+            setContent {
+                StanTheme {
+                    val currentRecordId by DecisionQueueManager.activeRecordIdFlow.collectAsState()
+                    val refreshTrigger by DecisionQueueManager.refreshTriggerFlow.collectAsState()
+                    val remainingQueueCount by DecisionQueueManager.queueCountFlow.collectAsState()
+                    val stanPrefs = remember { StanPreferences(context) }
+                    val isPrivacyMode by stanPrefs.privacyModeFlow.collectAsState()
+                    val positionConfig by stanPrefs.popupPositionFlow.collectAsState()
+
+                    var record by remember {
+                        val cached = primedRecord.get()
+                        mutableStateOf(
+                            if (cached != null && cached.id == currentRecordId && cached.status == ScreenshotStatus.WAITING_FOR_USER) {
+                                cached
+                            } else {
+                                null
+                            }
+                        )
+                    }
+
+                    LaunchedEffect(currentRecordId, refreshTrigger) {
+                        if (!isShowing) {
+                            return@LaunchedEffect
+                        }
+                        if (!canDrawOverlaysSafe(context)) {
+                            record = null
+                            DecisionQueueManager.clearQueue()
+                            forceDismiss(context, "permission_revoked")
+                            return@LaunchedEffect
+                        }
+
+                        val id = currentRecordId
+                        if (id != null && id > 0L) {
+                            val cached = primedRecord.get()
+                            if (cached != null && cached.id == id && cached.status == ScreenshotStatus.WAITING_FOR_USER) {
+                                record = cached
+                                primedRecord.compareAndSet(cached, null)
+                            }
+                            val loaded = withContext(Dispatchers.IO) {
+                                StanDatabase.getDatabase(context).screenshotDao().getById(id)
+                            }
+                            if (loaded == null || loaded.status != ScreenshotStatus.WAITING_FOR_USER) {
+                                StanLogger.d(
+                                    TAG,
+                                    "Record $id missing or status=${loaded?.status}; advancing queue"
+                                )
+                                record = null
+                                DecisionQueueManager.advanceQueue()
+                            } else {
+                                record = loaded
+                            }
+                        } else {
+                            record = null
+                            forceDismiss(context, "queue_empty")
+                        }
+                    }
+
+                    val activeRecord = record
+                    if (activeRecord != null) {
+                        val allowEdit = com.example.data.canOfferEditInPopup(
+                            record = activeRecord,
+                            isLiveDetection = activeRecord.isLiveDetection
+                        )
+                        QuickDecisionPopupContent(
+                            record = activeRecord,
+                            remainingQueueCount = remainingQueueCount,
+                            isPrivacyMode = isPrivacyMode,
+                            allowEdit = allowEdit,
+                            isOverlay = true,
+                            sizeMode = positionConfig.sizeMode,
+                            positionConfig = positionConfig,
+                            onCardSizeChanged = { widthPx, heightPx ->
+                                updateOverlayPositionOnMainThread(context, widthPx, heightPx, positionConfig)
+                            },
+                            onApplyDecision = { retention, customMs, customKey ->
+                                val targetId = activeRecord.id
+                                overlayScope.launch {
+                                    NotificationActionReceiver.applyRetentionDecision(
+                                        context = context,
+                                        recordId = targetId,
+                                        retention = retention,
+                                        customDurationMs = customMs,
+                                        customKey = customKey
+                                    )
+                                    val notifId = StanNotificationHelper.decisionNotificationId(targetId)
+                                    StanNotificationHelper.cancelDecisionNotification(context, notifId)
+                                }
+                                DecisionQueueManager.advanceQueue()
+                            },
+                            onDismiss = {
+                                // If the user dismisses the second pop-up for a Stan-created cropped copy
+                                // with X, treat it as Keep so it is never deleted without a timer chosen.
+                                if (activeRecord.createdByStan && activeRecord.status == ScreenshotStatus.WAITING_FOR_USER) {
+                                    val targetId = activeRecord.id
+                                    overlayScope.launch {
+                                        NotificationActionReceiver.applyRetentionDecision(
+                                            context = context,
+                                            recordId = targetId,
+                                            retention = RetentionType.KEEP
+                                        )
+                                        val notifId = StanNotificationHelper.decisionNotificationId(targetId)
+                                        StanNotificationHelper.cancelDecisionNotification(context, notifId)
+                                    }
+                                }
+                                DecisionQueueManager.clearQueue()
+                                forceDismiss(context, "user_dismiss")
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun readWindowBoundsAndInsets(context: Context): IntArray {
+        val wm = windowManager ?: (context.getSystemService(Context.WINDOW_SERVICE) as WindowManager)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val metrics = wm.currentWindowMetrics
+            val bounds = metrics.bounds
+            val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.statusBars() or
+                    WindowInsets.Type.navigationBars() or
+                    WindowInsets.Type.displayCutout()
+            )
+            intArrayOf(bounds.width(), bounds.height(), insets.top, insets.bottom)
+        } else {
+            val dm = context.resources.displayMetrics
+            val res = context.resources
+            val statusId = res.getIdentifier("status_bar_height", "dimen", "android")
+            val navId = res.getIdentifier("navigation_bar_height", "dimen", "android")
+            val statusPx = if (statusId > 0) res.getDimensionPixelSize(statusId) else 0
+            val navPx = if (navId > 0) res.getDimensionPixelSize(navId) else 0
+            intArrayOf(dm.widthPixels, dm.heightPixels, statusPx, navPx)
+        }
+    }
+
+    private fun buildLayoutParams(
+        context: Context,
+        cardWidthPx: Int = lastCardWidthPx,
+        cardHeightPx: Int = lastCardHeightPx,
+        configOverride: PopupPositionConfig? = null
+    ): WindowManager.LayoutParams {
+        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val config = configOverride ?: StanPreferences(context).getPopupPositionConfig()
+        val density = context.resources.displayMetrics.density
+        val bounds = readWindowBoundsAndInsets(context)
+        val screenW = bounds[0]
+        val screenH = bounds[1]
+        val topInset = bounds[2]
+        val bottomInset = bounds[3]
+
+        val edgeMarginPx = (PopupPositionMath.EDGE_MARGIN_DP * density).roundToInt()
+        val previewClearancePx = (PopupPositionMath.SCREENSHOT_PREVIEW_CLEARANCE_DP * density).roundToInt()
+        val estCardW = if (cardWidthPx > 0) {
+            cardWidthPx
+        } else {
+            minOf(screenW - (edgeMarginPx * 2), (config.sizeMode.maxWidthDp * density).roundToInt())
+                .coerceAtLeast(1)
+        }
+        val estCardH = if (cardHeightPx > 0) {
+            cardHeightPx
+        } else {
+            (420f * density).roundToInt().coerceAtMost((screenH - topInset - bottomInset).coerceAtLeast(1))
+        }
+
+        val layout = PopupPositionMath.computeLayout(
+            screenWidthPx = screenW,
+            screenHeightPx = screenH,
+            topInsetPx = topInset,
+            bottomInsetPx = bottomInset,
+            cardWidthPx = estCardW,
+            cardHeightPx = estCardH,
+            fractionX = config.fractionX,
+            fractionY = config.fractionY,
+            avoidSystemScreenshotPreview = config.avoidSystemScreenshotPreview,
+            screenshotPreviewClearancePx = previewClearancePx,
+            edgeMarginPx = edgeMarginPx
+        )
+
+        val centeredHorizontally = abs(config.fractionX - 0.5f) < 0.015f
+        return WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            if (centeredHorizontally) {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                x = 0
+            } else {
+                gravity = Gravity.TOP or Gravity.START
+                x = layout.leftPx
+            }
+            y = layout.windowYOffsetPx
+        }
+    }
+
+    private fun updateOverlayPositionOnMainThread(
+        context: Context,
+        cardWidthPx: Int,
+        cardHeightPx: Int,
+        config: PopupPositionConfig
+    ) {
+        if (cardWidthPx <= 0 || cardHeightPx <= 0) return
+        lastCardWidthPx = cardWidthPx
+        lastCardHeightPx = cardHeightPx
+        val view = composeView ?: return
+        if (!isShowing || !view.isAttachedToWindow) return
+        try {
+            val nextParams = buildLayoutParams(context, cardWidthPx, cardHeightPx, config)
+            val currentParams = view.layoutParams as? WindowManager.LayoutParams
+            if (currentParams == null ||
+                currentParams.gravity != nextParams.gravity ||
+                currentParams.x != nextParams.x ||
+                currentParams.y != nextParams.y
+            ) {
+                windowManager?.updateViewLayout(view, nextParams)
+            }
+        } catch (e: Exception) {
+            StanLogger.w(TAG, "Error repositioning overlay: ${e.message}")
         }
     }
 
@@ -201,126 +495,30 @@ object QuickDecisionOverlayManager {
             StanLogger.d(TAG, "Overlay already shown; updating content for record $activeId (reason=$reason)")
             try {
                 windowManager?.updateViewLayout(composeView, composeView?.layoutParams)
+                StanScanRunner.markOverlayShown(activeId)
             } catch (e: Exception) {
                 StanLogger.w(TAG, "Error updating overlay layout: ${e.message}")
             }
             return
         }
 
-        // Tear down any stale detached view before attaching a fresh one.
-        if (composeView != null || isShowing) {
+        // Reuse pre-warmed WindowManager + ComposeView if available and unattached; otherwise create fresh.
+        if (isShowing || (composeView != null && composeView?.isAttachedToWindow == true)) {
             removeViewOnMainThread("cleanup_before_show")
         }
 
         try {
-            windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            lifecycleOwner = OverlayLifecycleOwner().apply {
-                onResume()
+            if (composeView == null || lifecycleOwner == null || windowManager == null) {
+                createOverlayObjectsOnMainThread(context)
             }
+            lifecycleOwner?.onResume()
+            val view = composeView ?: throw IllegalStateException("Overlay ComposeView unavailable")
+            val params = buildLayoutParams(context)
 
-            composeView = ComposeView(context).apply {
-                setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
-                setViewTreeLifecycleOwner(lifecycleOwner)
-                setViewTreeSavedStateRegistryOwner(lifecycleOwner)
-                setViewTreeViewModelStoreOwner(lifecycleOwner)
-
-                setContent {
-                    StanTheme {
-                        val currentRecordId by DecisionQueueManager.activeRecordIdFlow.collectAsState()
-                        val refreshTrigger by DecisionQueueManager.refreshTriggerFlow.collectAsState()
-                        val remainingQueueCount by DecisionQueueManager.queueCountFlow.collectAsState()
-                        val stanPrefs = remember { StanPreferences(context) }
-                        val isPrivacyMode by stanPrefs.privacyModeFlow.collectAsState()
-
-                        var record by remember { mutableStateOf<ScreenshotRecord?>(null) }
-
-                        LaunchedEffect(currentRecordId, refreshTrigger) {
-                            if (!canDrawOverlaysSafe(context)) {
-                                record = null
-                                DecisionQueueManager.clearQueue()
-                                forceDismiss(context, "permission_revoked")
-                                return@LaunchedEffect
-                            }
-
-                            val id = currentRecordId
-                            if (id != null && id > 0L) {
-                                val loaded = withContext(Dispatchers.IO) {
-                                    StanDatabase.getDatabase(context).screenshotDao().getById(id)
-                                }
-                                if (loaded == null || loaded.status != ScreenshotStatus.WAITING_FOR_USER) {
-                                    StanLogger.d(
-                                        TAG,
-                                        "Record $id missing or status=${loaded?.status}; advancing queue"
-                                    )
-                                    record = null
-                                    DecisionQueueManager.advanceQueue()
-                                } else {
-                                    record = loaded
-                                }
-                            } else {
-                                record = null
-                                forceDismiss(context, "queue_empty")
-                            }
-                        }
-
-                        val activeRecord = record
-                        if (activeRecord != null) {
-                            val allowEdit = com.example.data.canOfferEditInPopup(
-                                record = activeRecord,
-                                isLiveDetection = activeRecord.isLiveDetection
-                            )
-                            QuickDecisionPopupContent(
-                                record = activeRecord,
-                                remainingQueueCount = remainingQueueCount,
-                                isPrivacyMode = isPrivacyMode,
-                                allowEdit = allowEdit,
-                                isOverlay = true,
-                                onApplyDecision = { retention, customMs, customKey ->
-                                    val targetId = activeRecord.id
-                                    overlayScope.launch {
-                                        NotificationActionReceiver.applyRetentionDecision(
-                                            context = context,
-                                            recordId = targetId,
-                                            retention = retention,
-                                            customDurationMs = customMs,
-                                            customKey = customKey
-                                        )
-                                        val notifId = StanNotificationHelper.decisionNotificationId(targetId)
-                                        StanNotificationHelper.cancelDecisionNotification(context, notifId)
-                                    }
-                                    DecisionQueueManager.advanceQueue()
-                                },
-                                onDismiss = {
-                                    DecisionQueueManager.clearQueue()
-                                    forceDismiss(context, "user_dismiss")
-                                }
-                            )
-                        }
-                    }
-                }
-            }
-
-            val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            } else {
-                @Suppress("DEPRECATION")
-                WindowManager.LayoutParams.TYPE_PHONE
-            }
-
-            val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                overlayType,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-                PixelFormat.TRANSLUCENT
-            ).apply {
-                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            }
-
-            windowManager?.addView(composeView, params)
+            windowManager?.addView(view, params)
             isShowing = true
             _isOverlayShowingFlow.value = true
+            StanScanRunner.markOverlayShown(activeId)
             StanLogger.i(TAG, "Overlay shown (reason=$reason, recordId=$activeId)")
         } catch (e: Exception) {
             StanLogger.e(TAG, "Failed to add WindowManager overlay (reason=$reason): ${e.message}", e)
@@ -330,6 +528,15 @@ object QuickDecisionOverlayManager {
                 QuickDecisionActivity.launch(context, fallbackId)
             }
         }
+    }
+
+    private fun cleanupObjectsOnMainThread(reason: String) {
+        composeView = null
+        lifecycleOwner?.onDestroy()
+        lifecycleOwner = null
+        isShowing = false
+        _isOverlayShowingFlow.value = false
+        StanLogger.d(TAG, "Overlay objects cleaned up (reason=$reason)")
     }
 
     private fun removeViewOnMainThread(reason: String) {
@@ -347,6 +554,7 @@ object QuickDecisionOverlayManager {
             lifecycleOwner = null
             isShowing = false
             _isOverlayShowingFlow.value = false
+            primedRecord.set(null)
             if (hadView) {
                 StanLogger.i(TAG, "Overlay removed (reason=$reason)")
             }

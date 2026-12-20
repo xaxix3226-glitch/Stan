@@ -2,6 +2,7 @@ package com.example.detection
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import com.example.data.RetentionHelper
 import com.example.data.RetentionType
 import com.example.data.ScreenshotRecord
@@ -18,29 +19,96 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
+ * Snapshot of step timings (ms since onChange received) for a single screenshot capture.
+ */
+data class CaptureLatencySample(
+    val uri: String,
+    val recordId: Long,
+    val displayName: String,
+    val onChangeElapsedMs: Long,
+    val fileVerifiedMs: Long,
+    val dbInsertedMs: Long,
+    val overlayShownMs: Long = -1L
+)
+
+/**
  * Process-wide coordinator for all MediaStore screenshot/screen-recording scans.
- * Enforces a single process-wide Mutex and coalesces rapid ContentObserver events
- * without dropping captures that arrive mid-scan.
+ * Enforces a single process-wide Mutex and processes MediaStore URIs immediately
+ * without a fixed delay, coalescing bursts that arrive mid-scan.
  */
 object StanScanRunner {
 
     private const val TAG = "StanScanRunner"
-    private const val DEFAULT_COALESCE_DELAY_MS = 350L
+    private const val LATENCY_TAG = "Latency"
+    const val DEFAULT_COALESCE_DELAY_MS = 0L
+    const val IMAGE_RETRY_DELAY_MS = 70L
+    const val IMAGE_MAX_RETRIES = 10
+    const val VIDEO_PENDING_RETRY_DELAY_MS = 600L
+    const val VIDEO_STABILITY_RETRY_DELAY_MS = 500L
+    private const val MAX_TIMING_ENTRIES = 128
 
     private val scanMutex = Mutex()
     private val pendingUris = ConcurrentLinkedQueue<Uri>()
     private val scanQueued = AtomicBoolean(false)
     private val runnerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private val onChangeElapsedByUri = ConcurrentHashMap<String, Long>()
+    private val onChangeElapsedByRecordId = ConcurrentHashMap<Long, Long>()
+    private val latencySamplesByRecordId = ConcurrentHashMap<Long, CaptureLatencySample>()
+
+    fun recordOnChange(uri: Uri?, timestampMs: Long = SystemClock.elapsedRealtime()): Long {
+        if (uri != null) {
+            pruneMapIfNeeded(onChangeElapsedByUri)
+            onChangeElapsedByUri.putIfAbsent(uri.toString(), timestampMs)
+            StanLogger.i(LATENCY_TAG, "onChange received (0ms): uri=$uri")
+        } else {
+            StanLogger.i(LATENCY_TAG, "onChange received (0ms): uri=null")
+        }
+        return timestampMs
+    }
+
+    fun markOverlayShown(recordId: Long, nowElapsedMs: Long = SystemClock.elapsedRealtime()): Long {
+        val startMs = onChangeElapsedByRecordId.remove(recordId) ?: return -1L
+        val elapsed = (nowElapsedMs - startMs).coerceAtLeast(0L)
+        val prev = latencySamplesByRecordId[recordId]
+        if (prev != null) {
+            latencySamplesByRecordId[recordId] = prev.copy(overlayShownMs = elapsed)
+        }
+        StanLogger.i(LATENCY_TAG, "overlay shown (+${elapsed}ms): recordId=$recordId")
+        return elapsed
+    }
+
+    fun getLastLatencySample(recordId: Long): CaptureLatencySample? = latencySamplesByRecordId[recordId]
+
+    fun clearLatencyTrackingForTests() {
+        onChangeElapsedByUri.clear()
+        onChangeElapsedByRecordId.clear()
+        latencySamplesByRecordId.clear()
+    }
+
+    private fun <K, V> pruneMapIfNeeded(map: ConcurrentHashMap<K, V>) {
+        if (map.size > MAX_TIMING_ENTRIES) {
+            val iterator = map.entries.iterator()
+            var removed = 0
+            while (iterator.hasNext() && removed < MAX_TIMING_ENTRIES / 2) {
+                iterator.next()
+                iterator.remove()
+                removed++
+            }
+        }
+    }
+
     fun onMediaStoreChanged(context: Context, uri: Uri?) {
+        recordOnChange(uri)
         if (uri != null) {
             pendingUris.add(uri)
         }
-        enqueueCoalescedScan(context)
+        enqueueCoalescedScan(context, delayMs = DEFAULT_COALESCE_DELAY_MS)
     }
 
     fun enqueueCoalescedScan(context: Context, delayMs: Long = DEFAULT_COALESCE_DELAY_MS) {
@@ -48,7 +116,9 @@ object StanScanRunner {
         if (scanQueued.compareAndSet(false, true)) {
             runnerScope.launch {
                 try {
-                    delay(delayMs)
+                    if (delayMs > 0L) {
+                        delay(delayMs)
+                    }
                     drainAndScan(appContext)
                 } catch (e: Exception) {
                     scanQueued.set(false)
@@ -89,7 +159,7 @@ object StanScanRunner {
                 isManualScan = false,
                 targetUris = batchUris
             )
-            StanLogger.i(TAG, "Coalesced scan completed, found ${found.size} new captures")
+            StanLogger.i(TAG, "Immediate scan completed, found ${found.size} new captures")
             val prefs = StanPreferences(appContext)
             if (prefs.isMonitoringEnabled() && !prefs.isPaused()) {
                 ScreenshotDeletionScheduler.executeDeletions(appContext)
@@ -147,36 +217,55 @@ object StanScanRunner {
 
         val candidates = mutableMapOf<String, DiscoveredScreenshot>()
         val resolvedTargetUriSet = mutableSetOf<Uri>()
+        val targetStartTimes = mutableMapOf<String, Long>()
 
         // 1. Direct evaluation of specific URIs from ContentObserver / JobScheduler triggers
         for (targetUri in targetUris) {
-            val single = ScreenshotDetector.queryScreenshotByUri(context, targetUri)
+            val uriKey = targetUri.toString()
+            val startMs = onChangeElapsedByUri[uriKey] ?: SystemClock.elapsedRealtime()
+            var single = ScreenshotDetector.queryScreenshotByUri(context, targetUri)
+            // If MediaStore row is momentarily unavailable right after onChange, do short retries
+            var lookupAttempt = 0
+            while (single == null && lookupAttempt < 3) {
+                delay(IMAGE_RETRY_DELAY_MS)
+                single = ScreenshotDetector.queryScreenshotByUri(context, targetUri)
+                lookupAttempt++
+            }
             if (single != null) {
-                candidates[single.uri.toString()] = single
+                val singleKey = single.uri.toString()
+                candidates[singleKey] = single
                 resolvedTargetUriSet.add(single.uri)
+                targetStartTimes[singleKey] = startMs
+                onChangeElapsedByUri.putIfAbsent(singleKey, startMs)
             }
         }
 
-        // 2. Scan recent screenshots or full device scan if requested manually
+        // 2. Skip full gallery scan whenever specific URI(s) were supplied by onChange (non-manual).
         val lastScanSec = preferences.getLastScanTimestamp() / 1000L
-        val minTimeSec = if (isManualScan) {
-            0L
-        } else if (lastScanSec > 0) {
-            (lastScanSec - 120L).coerceAtLeast(0L)
+        val shouldRunGalleryScan = isManualScan || targetUris.isEmpty()
+
+        if (shouldRunGalleryScan) {
+            val minTimeSec = if (isManualScan) {
+                0L
+            } else if (lastScanSec > 0) {
+                (lastScanSec - 120L).coerceAtLeast(0L)
+            } else {
+                (System.currentTimeMillis() / 1000L) - 300L
+            }
+
+            StanLogger.d(TAG, "Starting gallery scan with minDateAddedSec=$minTimeSec, isManualScan=$isManualScan")
+
+            val discovered = ScreenshotDetector.queryRecentScreenshots(
+                context = context,
+                minDateAddedSec = minTimeSec,
+                limit = if (isManualScan) 5000 else 1000
+            )
+
+            for (item in discovered) {
+                candidates[item.uri.toString()] = item
+            }
         } else {
-            (System.currentTimeMillis() / 1000L) - 300L
-        }
-
-        StanLogger.d(TAG, "Starting scan with minDateAddedSec=$minTimeSec, isManualScan=$isManualScan")
-
-        val discovered = ScreenshotDetector.queryRecentScreenshots(
-            context = context,
-            minDateAddedSec = minTimeSec,
-            limit = if (isManualScan) 5000 else 1000
-        )
-
-        for (item in discovered) {
-            candidates[item.uri.toString()] = item
+            StanLogger.d(TAG, "URI-only fast path: skipping full gallery scan for ${targetUris.size} URI(s)")
         }
 
         StanLogger.d(TAG, "Discovered ${candidates.size} candidates from MediaStore")
@@ -187,19 +276,15 @@ object StanScanRunner {
 
         for (item in candidates.values) {
             val uriStr = item.uri.toString()
+            val startElapsedMs = targetStartTimes[uriStr]
+                ?: onChangeElapsedByUri[uriStr]
+                ?: SystemClock.elapsedRealtime()
 
-            // Verify file existence in MediaStore
-            var stability = ScreenshotDetector.verifyStability(context, item.uri, item.sizeBytes)
-            if (!stability.exists) {
-                StanLogger.w(TAG, "Candidate discarded: file does not exist in MediaStore (${item.displayName})")
-                continue
-            }
-
-            // Duplicate prevention: check if URI already tracked.
-            // Tracked items (including WAITING_FOR_USER recordings and Stan-created cropped copies)
-            // must never re-trigger popups or get auto-scheduled.
+            // Duplicate prevention FIRST (cheap indexed room query) so already-tracked URIs
+            // never pay verification/retry cost or re-trigger popups.
             val existingByUri = dao.getByUri(uriStr)
             if (existingByUri != null) {
+                onChangeElapsedByUri.remove(uriStr)
                 if (existingByUri.createdByStan) {
                     StanLogger.d(TAG, "Ignoring Stan-created file: ${item.displayName}")
                 } else {
@@ -208,15 +293,31 @@ object StanScanRunner {
                 continue
             }
 
-            // Screen recording special handling: if actively pending, the user is still recording.
+            // Fast stability check for screenshots (IS_PENDING == 0 && size > 0, no double-size match).
+            // Videos keep the existing full recording-completion check.
+            val fastImage = !item.isVideo
+            var stability = ScreenshotDetector.verifyStability(
+                context = context,
+                uri = item.uri,
+                initialSize = item.sizeBytes,
+                fastImageCheck = fastImage
+            )
+            if (!stability.exists) {
+                onChangeElapsedByUri.remove(uriStr)
+                StanLogger.w(TAG, "Candidate discarded: file does not exist in MediaStore (${item.displayName})")
+                continue
+            }
+
             if (item.isVideo && stability.isPending) {
+                // Screen recording special handling: if actively pending, wait until recording finishes.
                 var pendingRetries = 0
                 while (stability.isPending && pendingRetries < 3) {
-                    delay(600L)
-                    stability = ScreenshotDetector.verifyStability(context, item.uri, stability.currentSize)
+                    delay(VIDEO_PENDING_RETRY_DELAY_MS)
+                    stability = ScreenshotDetector.verifyStability(context, item.uri, stability.currentSize, fastImageCheck = false)
                     pendingRetries++
                 }
                 if (stability.isPending) {
+                    onChangeElapsedByUri.remove(uriStr)
                     StanLogger.i(TAG, "Screen recording is currently in progress: ${item.displayName}. Waiting until user presses stop.")
                     continue
                 }
@@ -224,26 +325,38 @@ object StanScanRunner {
 
             // Wait for file writing completion and container finalization
             var attempts = 0
-            val maxAttempts = if (item.isVideo) 6 else 4
+            val maxAttempts = if (item.isVideo) 6 else IMAGE_MAX_RETRIES
+            val retryDelayMs = if (item.isVideo) VIDEO_STABILITY_RETRY_DELAY_MS else IMAGE_RETRY_DELAY_MS
             while (!stability.isStable && attempts < maxAttempts) {
-                StanLogger.d(TAG, "Candidate writing/pending, waiting 500ms (attempt ${attempts + 1}): ${item.displayName}")
-                delay(500L)
-                stability = ScreenshotDetector.verifyStability(context, item.uri, stability.currentSize)
+                StanLogger.d(TAG, "Candidate writing/pending, waiting ${retryDelayMs}ms (attempt ${attempts + 1}): ${item.displayName}")
+                delay(retryDelayMs)
+                stability = ScreenshotDetector.verifyStability(
+                    context = context,
+                    uri = item.uri,
+                    initialSize = stability.currentSize,
+                    fastImageCheck = fastImage
+                )
                 attempts++
             }
             if (!stability.exists || stability.isPending) {
+                onChangeElapsedByUri.remove(uriStr)
                 StanLogger.w(TAG, "Candidate vanished or still pending: ${item.displayName}")
                 continue
             }
 
             val finalSizeBytes = stability.currentSize.coerceAtLeast(item.sizeBytes)
             if (finalSizeBytes <= 0L) {
+                onChangeElapsedByUri.remove(uriStr)
                 StanLogger.w(TAG, "Candidate has 0 byte size: ${item.displayName}")
                 continue
             }
 
+            val verifiedElapsedMs = (SystemClock.elapsedRealtime() - startElapsedMs).coerceAtLeast(0L)
+            StanLogger.i(LATENCY_TAG, "file verified (+${verifiedElapsedMs}ms, attempts=$attempts): ${item.displayName}")
+
             val existingByName = dao.getByDisplayName(item.displayName)
             if (existingByName != null && existingByName.sizeBytes == finalSizeBytes) {
+                onChangeElapsedByUri.remove(uriStr)
                 StanLogger.d(TAG, "Candidate already tracked by name & matching size: ${item.displayName}")
                 continue
             }
@@ -323,6 +436,27 @@ object StanScanRunner {
             val newId = dao.insert(record)
             if (newId > 0) {
                 val insertedRecord = record.copy(id = newId)
+                val dbInsertedElapsedMs = (SystemClock.elapsedRealtime() - startElapsedMs).coerceAtLeast(0L)
+                onChangeElapsedByUri.remove(uriStr)
+                pruneMapIfNeeded(onChangeElapsedByRecordId)
+                pruneMapIfNeeded(latencySamplesByRecordId)
+                onChangeElapsedByRecordId[insertedRecord.id] = startElapsedMs
+                latencySamplesByRecordId[insertedRecord.id] = CaptureLatencySample(
+                    uri = uriStr,
+                    recordId = insertedRecord.id,
+                    displayName = insertedRecord.displayName,
+                    onChangeElapsedMs = startElapsedMs,
+                    fileVerifiedMs = verifiedElapsedMs,
+                    dbInsertedMs = dbInsertedElapsedMs
+                )
+                StanLogger.i(LATENCY_TAG, "DB record inserted (+${dbInsertedElapsedMs}ms): recordId=${insertedRecord.id} '${insertedRecord.displayName}'")
+
+                // Show overlay back-to-back with DB insert BEFORE alarm scheduling or notification posting
+                if (isLiveDetection && initialStatus == ScreenshotStatus.WAITING_FOR_USER) {
+                    com.example.ui.QuickDecisionOverlayManager.primeRecord(insertedRecord)
+                    QuickDecisionManager.showDecisionPopup(context, insertedRecord.id)
+                }
+
                 preferences.setLastCapture(now, insertedRecord.displayName)
                 StanLogger.i(TAG, "Tracked capture '${insertedRecord.displayName}' (live=$isLiveDetection, status=$initialStatus, rule=$initialRetentionName)")
 
@@ -332,16 +466,15 @@ object StanScanRunner {
                     ScreenshotDeletionScheduler.scheduleDeletion(context, insertedRecord)
                 }
 
-                if (isLiveDetection && initialStatus == ScreenshotStatus.WAITING_FOR_USER) {
-                    QuickDecisionManager.showDecisionPopup(context, insertedRecord.id)
-
-                    if (preferences.areNotificationsEnabled()) {
-                        StanNotificationHelper.showScreenshotDetectedNotification(context, insertedRecord)
-                    }
+                if (isLiveDetection && initialStatus == ScreenshotStatus.WAITING_FOR_USER &&
+                    preferences.areNotificationsEnabled()
+                ) {
+                    StanNotificationHelper.showScreenshotDetectedNotification(context, insertedRecord)
                 }
 
                 newRecords.add(insertedRecord)
             } else {
+                onChangeElapsedByUri.remove(uriStr)
                 StanLogger.e(TAG, "Failed to insert database record for ${item.displayName}")
             }
         }

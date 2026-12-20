@@ -3,12 +3,12 @@ package com.example
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -48,6 +48,7 @@ import com.example.data.StanDatabase
 import com.example.data.StanPermissionManager
 import com.example.data.StanPreferences
 import android.content.Intent
+import com.example.security.PinLockManager
 import com.example.service.ScreenshotMonitorService
 import com.example.service.StanCleanupWorker
 import com.example.service.StanNotificationHelper
@@ -56,11 +57,14 @@ import com.example.ui.PauseOption
 import com.example.ui.QuickDecisionManager
 import com.example.ui.QuickDecisionOverlayManager
 import com.example.ui.StanViewModel
+import com.example.ui.components.PinDialogMode
+import com.example.ui.components.PinLockDialog
 import com.example.ui.screens.CaptureViewerScreen
 import com.example.ui.screens.CategoryListScreen
 import com.example.ui.screens.CleanedStatsScreen
 import com.example.ui.screens.MainScreen
 import com.example.ui.screens.OnboardingScreen
+import com.example.ui.screens.PopupPositionDemoScreen
 import com.example.ui.screens.SettingsScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -72,7 +76,7 @@ import com.example.ui.theme.StanTextPrimary
 import com.example.ui.theme.StanTextSecondary
 import com.example.ui.theme.StanTheme
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
 
     private val viewModel: StanViewModel by viewModels()
 
@@ -90,12 +94,14 @@ class MainActivity : ComponentActivity() {
                 val cleanedSummary by viewModel.cleanedSummaryFlow.collectAsState()
                 val weeklyCleanedBars by viewModel.weeklyCleanedBarsFlow.collectAsState()
                 val permissionDiagnosis by viewModel.permissionDiagnosis.collectAsState()
+                val pinState by PinLockManager.stateFlow.collectAsState()
+                val protectWindow = uiState.isPrivacyModeEnabled || pinState.isPinEnabled
 
-                LaunchedEffect(uiState.isPrivacyModeEnabled) {
+                LaunchedEffect(protectWindow) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        setRecentsScreenshotEnabled(!uiState.isPrivacyModeEnabled)
+                        setRecentsScreenshotEnabled(!protectWindow)
                     } else {
-                        if (uiState.isPrivacyModeEnabled) {
+                        if (protectWindow) {
                             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                         } else {
                             window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -106,6 +112,17 @@ class MainActivity : ComponentActivity() {
                 var pendingDeleteRecord by remember { mutableStateOf<ScreenshotRecord?>(null) }
                 var pendingBulkDeleteCount by remember { mutableIntStateOf(0) }
                 var userInitiatedStorageFix by remember { mutableStateOf(false) }
+                var showUnlockDialog by remember { mutableStateOf(false) }
+                var pendingUnlockAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+                fun runWithPinCheck(action: () -> Unit) {
+                    if (PinLockManager.requiresUnlock(context)) {
+                        pendingUnlockAction = action
+                        showUnlockDialog = true
+                    } else {
+                        action()
+                    }
+                }
 
                 val storagePermissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -153,9 +170,18 @@ class MainActivity : ComponentActivity() {
 
                 DisposableEffect(lifecycleOwner) {
                     val observer = LifecycleEventObserver { _, event ->
-                        if (event == Lifecycle.Event.ON_RESUME) {
-                            QuickDecisionOverlayManager.onHostResumed(context)
-                            viewModel.refreshPermissions()
+                        when (event) {
+                            Lifecycle.Event.ON_RESUME -> {
+                                PinLockManager.checkUnlockExpiry()
+                                QuickDecisionOverlayManager.onHostResumed(context)
+                                viewModel.refreshPermissions()
+                            }
+                            Lifecycle.Event.ON_STOP -> {
+                                if (!isChangingConfigurations) {
+                                    PinLockManager.onAppBackgrounded()
+                                }
+                            }
+                            else -> Unit
                         }
                     }
                     lifecycleOwner.lifecycle.addObserver(observer)
@@ -278,8 +304,25 @@ class MainActivity : ComponentActivity() {
                         )
                     }
 
+                    if (showUnlockDialog) {
+                        PinLockDialog(
+                            mode = PinDialogMode.UNLOCK,
+                            onDismiss = {
+                                showUnlockDialog = false
+                                pendingUnlockAction = null
+                            },
+                            onSuccess = {
+                                val nextAction = pendingUnlockAction
+                                showUnlockDialog = false
+                                pendingUnlockAction = null
+                                nextAction?.invoke()
+                            }
+                        )
+                    }
+
                     val activeRouteKey = when {
                         uiState.viewingRecordId != null -> "viewer_${uiState.viewingRecordId}"
+                        uiState.isPositionDemoOpen -> "position_demo"
                         uiState.isSettingsOpen -> "settings"
                         uiState.isCleanedStatsOpen -> "cleaned_stats"
                         uiState.activeListGroup != null -> "group_${uiState.activeListGroup!!.name}"
@@ -304,16 +347,30 @@ class MainActivity : ComponentActivity() {
                                             record = viewerRecord,
                                             popupPresets = uiState.popupPresets,
                                             isPrivacyMode = uiState.isPrivacyModeEnabled,
-                                            onTogglePrivacyMode = { viewModel.togglePrivacyMode() },
+                                            onTogglePrivacyMode = {
+                                                if (uiState.isPrivacyModeEnabled) {
+                                                    runWithPinCheck { viewModel.togglePrivacyMode() }
+                                                } else {
+                                                    viewModel.togglePrivacyMode()
+                                                }
+                                            },
                                             onSetRetention = { id, ret -> viewModel.setRetention(id, ret) },
                                             onCustomRetention = { id, ms, key -> viewModel.setCustomRetention(id, ms, key) },
                                             onKeep = { id -> viewModel.setRetention(id, RetentionType.KEEP) },
                                             onDeleteNow = { rec -> requestSingleDelete(rec) },
-                                            onBack = { viewModel.closeViewer() }
+                                            onBack = { viewModel.closeViewer() },
+                                            onRequirePinUnlock = { action -> runWithPinCheck(action) }
                                         )
                                     } else {
                                         LaunchedEffect(Unit) { viewModel.closeViewer() }
                                     }
+                                }
+                                route == "position_demo" -> {
+                                    PopupPositionDemoScreen(
+                                        initialConfig = uiState.popupPositionConfig,
+                                        onSave = { config -> viewModel.savePopupPositionConfig(config) },
+                                        onBack = { viewModel.closePositionDemo() }
+                                    )
                                 }
                                 route == "settings" -> {
                                     SettingsScreen(
@@ -326,11 +383,22 @@ class MainActivity : ComponentActivity() {
                                         onSetDefaultRetention = { rule -> viewModel.setDefaultRetentionRule(rule) },
                                         onSavePopupPreset = { slot, amount, unit, enabled -> viewModel.savePopupPreset(slot, amount, unit, enabled) },
                                         onResetPopupPresets = { viewModel.resetPopupPresets() },
-                                        onTogglePrivacyMode = { enabled -> viewModel.setPrivacyModeEnabled(enabled) },
+                                         onTogglePrivacyMode = { enabled ->
+                                            if (!enabled) {
+                                                runWithPinCheck { viewModel.setPrivacyModeEnabled(false) }
+                                            } else {
+                                                viewModel.setPrivacyModeEnabled(true)
+                                            }
+                                        },
                                         onToggleNotifications = { enabled -> viewModel.setNotificationsEnabled(enabled) },
                                         onToggleDailyDigest = { enabled -> viewModel.setDailyDigestEnabled(enabled) },
                                         onSetDailyDigestTime = { hour, minute -> viewModel.setDailyDigestTime(hour, minute) },
                                         onToggleDeletionConfirmation = { show -> viewModel.setShowDeletionConfirmation(show) },
+                                        onSetAfterSavingCropMode = { mode -> viewModel.setAfterSavingCropMode(mode) },
+                                        onSetPopupPositionPreset = { preset -> viewModel.setPopupPositionPreset(preset) },
+                                        onSetPopupAvoidScreenshotPreview = { avoid -> viewModel.setPopupAvoidScreenshotPreview(avoid) },
+                                        onOpenPositionDemo = { viewModel.openPositionDemo() },
+                                        onSetHomeWaitingItemsMode = { mode -> viewModel.setHomeWaitingItemsMode(mode) },
                                         onRequestStoragePermission = { launchStoragePermissionFix() },
                                         onRefreshPermissions = { viewModel.refreshPermissions() },
                                         onImportExistingCaptures = { viewModel.scanDeviceNow() }
@@ -351,8 +419,14 @@ class MainActivity : ComponentActivity() {
                                         uiState = uiState,
                                         allRecords = allScreenshots,
                                         onBack = { viewModel.closeListGroup() },
-                                        onTogglePrivacyMode = { viewModel.togglePrivacyMode() },
-                                        onOpenViewer = { rec -> viewModel.openViewer(rec.id) },
+                                        onTogglePrivacyMode = {
+                                            if (uiState.isPrivacyModeEnabled) {
+                                                runWithPinCheck { viewModel.togglePrivacyMode() }
+                                            } else {
+                                                viewModel.togglePrivacyMode()
+                                            }
+                                        },
+                                        onOpenViewer = { rec -> runWithPinCheck { viewModel.openViewer(rec.id) } },
                                         onToggleBulkSelect = { id -> viewModel.toggleBulkSelection(id) },
                                         onSelectAll = { ids -> viewModel.selectAll(ids) },
                                         onClearBulk = { viewModel.clearBulkSelection() },
@@ -371,7 +445,13 @@ class MainActivity : ComponentActivity() {
                                         uiState = uiState,
                                         allRecords = allScreenshots,
                                         permissionDiagnosis = permissionDiagnosis,
-                                        onTogglePrivacyMode = { viewModel.togglePrivacyMode() },
+                                        onTogglePrivacyMode = {
+                                            if (uiState.isPrivacyModeEnabled) {
+                                                runWithPinCheck { viewModel.togglePrivacyMode() }
+                                            } else {
+                                                viewModel.togglePrivacyMode()
+                                            }
+                                        },
                                         onOpenSettings = { viewModel.openSettings() },
                                         onOpenGroup = { group ->
                                             if (group == CaptureListGroup.CLEANED) {
@@ -380,7 +460,7 @@ class MainActivity : ComponentActivity() {
                                                 viewModel.openListGroup(group)
                                             }
                                         },
-                                        onOpenViewer = { rec -> viewModel.openViewer(rec.id) },
+                                        onOpenViewer = { rec -> runWithPinCheck { viewModel.openViewer(rec.id) } },
                                         onEnableMonitoring = { viewModel.toggleMonitoring(true) },
                                         onPauseMonitoring = { viewModel.pauseMonitoring(PauseOption.MANUAL) },
                                         onResumeMonitoring = { viewModel.resumeMonitoring() },
@@ -403,7 +483,8 @@ class MainActivity : ComponentActivity() {
                                         onBulkSetRetention = { retention -> viewModel.bulkSetRetention(retention) },
                                         onBulkCustomRetention = { ms, key -> viewModel.bulkSetCustomRetention(ms, key) },
                                         onBulkKeep = { viewModel.bulkKeep() },
-                                        onBulkDeleteNow = { requestBulkDelete() }
+                                        onBulkDeleteNow = { requestBulkDelete() },
+                                        onRequirePinUnlock = { action -> runWithPinCheck(action) }
                                     )
                                 }
                             }

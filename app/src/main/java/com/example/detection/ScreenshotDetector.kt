@@ -261,8 +261,15 @@ object ScreenshotDetector {
 
     /**
      * Verifies if a screenshot/video file in MediaStore is stable (not pending and completed writing).
+     * When [fastImageCheck] is true (used for screenshots/images), the file is treated as ready
+     * as soon as it exists, IS_PENDING = 0, and size > 0 without requiring the size to match twice.
      */
-    fun verifyStability(context: Context, uri: Uri, initialSize: Long): FileStabilityResult {
+    fun verifyStability(
+        context: Context,
+        uri: Uri,
+        initialSize: Long,
+        fastImageCheck: Boolean = false
+    ): FileStabilityResult {
         var exists = false
         var isPending = false
         var currentSize = 0L
@@ -300,7 +307,11 @@ object ScreenshotDetector {
             return FileStabilityResult(exists = false, isStable = false, isPending = false, currentSize = 0L)
         }
 
-        val isStable = exists && !isPending && currentSize > 0L && (initialSize <= 0L || currentSize == initialSize)
+        val isStable = if (fastImageCheck) {
+            exists && !isPending && currentSize > 0L
+        } else {
+            exists && !isPending && currentSize > 0L && (initialSize <= 0L || currentSize == initialSize)
+        }
         return FileStabilityResult(
             exists = exists,
             isStable = isStable,

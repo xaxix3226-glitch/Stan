@@ -28,6 +28,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Visibility
@@ -41,6 +42,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -65,6 +67,7 @@ import com.example.data.RetentionType
 import com.example.data.ScreenshotRecord
 import com.example.data.ScreenshotStatus
 import com.example.data.isVideo
+import com.example.security.PinLockManager
 import com.example.ui.theme.StanBackground
 import com.example.ui.theme.StanBorder
 import com.example.ui.theme.StanRed
@@ -88,11 +91,14 @@ fun CaptureDetailSheet(
     onApplyCustom: (Long, String) -> Unit,
     onKeep: () -> Unit,
     onDeleteNow: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onRequirePinUnlock: (() -> Unit) -> Unit = { action -> action() }
 ) {
     if (selectedRecords.isEmpty()) return
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val pinState by PinLockManager.stateFlow.collectAsState()
+    val pinLocked = pinState.requiresUnlock
     val isBatch = selectedRecords.size > 1
     val primary = selectedRecords.first()
     val allDeleted = selectedRecords.all { it.status == ScreenshotStatus.DELETED }
@@ -138,7 +144,7 @@ fun CaptureDetailSheet(
             // Large Preview with Hold-to-peek
             if (!isBatch) {
                 var isPeeking by remember(primary.id) { mutableStateOf(false) }
-                val effectivelyHidden = isPrivacyMode && !isPeeking
+                val effectivelyHidden = pinLocked || (isPrivacyMode && !isPeeking)
 
                 Box(
                     modifier = Modifier
@@ -147,18 +153,24 @@ fun CaptureDetailSheet(
                         .clip(RoundedCornerShape(18.dp))
                         .background(StanBackground)
                         .border(1.dp, StanBorder, RoundedCornerShape(18.dp))
-                        .pointerInput(primary.id, isPrivacyMode) {
-                            if (!isPrivacyMode) return@pointerInput
-                            awaitEachGesture {
-                                awaitFirstDown(requireUnconsumed = false)
-                                isPeeking = true
-                                try {
-                                    waitForUpOrCancellation()
-                                } finally {
-                                    isPeeking = false
+                        .then(
+                            if (pinLocked) {
+                                Modifier.clickable { onRequirePinUnlock { } }
+                            } else {
+                                Modifier.pointerInput(primary.id, isPrivacyMode) {
+                                    if (!isPrivacyMode) return@pointerInput
+                                    awaitEachGesture {
+                                        awaitFirstDown(requireUnconsumed = false)
+                                        isPeeking = true
+                                        try {
+                                            waitForUpOrCancellation()
+                                        } finally {
+                                            isPeeking = false
+                                        }
+                                    }
                                 }
                             }
-                        }
+                        )
                         .testTag("sheet_large_preview"),
                     contentAlignment = Alignment.Center
                 ) {
@@ -167,7 +179,7 @@ fun CaptureDetailSheet(
                             uriString = primary.mediaStoreUri,
                             isVideo = primary.isVideo,
                             isHidden = true,
-                            contentDescription = "Preview hidden",
+                            contentDescription = if (pinLocked) "Preview locked behind PIN" else "Preview hidden",
                             eyeIconSize = 28.dp,
                             scrimAlpha = 0.45f,
                             modifier = Modifier.fillMaxSize()
@@ -186,14 +198,14 @@ fun CaptureDetailSheet(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Visibility,
+                                    imageVector = if (pinLocked) Icons.Default.Lock else Icons.Default.Visibility,
                                     contentDescription = null,
                                     tint = Color.White.copy(alpha = 0.9f),
                                     modifier = Modifier.size(14.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "Hold to peek",
+                                    text = if (pinLocked) "Tap to unlock with PIN" else "Hold to peek",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = Color.White.copy(alpha = 0.92f)

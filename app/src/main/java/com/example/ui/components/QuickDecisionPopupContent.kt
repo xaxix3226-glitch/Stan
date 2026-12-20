@@ -16,12 +16,21 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentSize
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -58,6 +67,10 @@ import com.example.data.ScreenshotRecord
 import com.example.data.StanPreferences
 import com.example.data.isMediaStoreVideo
 import com.example.ui.EditScreenshotActivity
+import com.example.ui.PopupPositionConfig
+import com.example.ui.PopupPositionMath
+import com.example.ui.PopupSizeMode
+import com.example.security.PinLockManager
 import com.example.ui.theme.StanBackground
 import com.example.ui.theme.StanBorder
 import com.example.ui.theme.StanRed
@@ -78,11 +91,20 @@ fun QuickDecisionPopupContent(
     onApplyDecision: (RetentionType, Long?, String?) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
-    isOverlay: Boolean = false
+    isOverlay: Boolean = false,
+    isDemoPreview: Boolean = false,
+    sizeMode: PopupSizeMode = PopupSizeMode.NORMAL,
+    positionConfig: PopupPositionConfig? = null,
+    onCardSizeChanged: ((widthPx: Int, heightPx: Int) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val stanPrefs = remember { StanPreferences(context) }
     val allPresets by stanPrefs.popupPresetsFlow.collectAsState()
+    val savedPositionConfig by stanPrefs.popupPositionFlow.collectAsState()
+    val effectivePosition = positionConfig ?: savedPositionConfig
+    val effectiveSizeMode = if (isDemoPreview) sizeMode else effectivePosition.sizeMode
+    val pinState by PinLockManager.stateFlow.collectAsState()
+    val hideThumbnail = isPrivacyMode || pinState.requiresUnlock
 
     val mainPresets = remember(allPresets) {
         val mains = allPresets.filter { it.isMainSlot }.take(4)
@@ -112,27 +134,16 @@ fun QuickDecisionPopupContent(
     // Strictly use MediaStore media type (not filename) for Edit eligibility
     val isVideo = record?.isMediaStoreVideo == true
 
-    // No tap-outside-to-dismiss on either overlay or Activity fallback.
-    val containerModifier = if (isOverlay) {
-        modifier
-            .wrapContentSize()
-            .navigationBarsPadding()
-            .padding(horizontal = 12.dp, vertical = 12.dp)
-    } else {
-        modifier
-            .fillMaxSize()
-            .navigationBarsPadding()
-            .padding(horizontal = 12.dp, vertical = 12.dp)
-    }
-
-    Box(
-        modifier = containerModifier,
-        contentAlignment = Alignment.BottomCenter
-    ) {
+    val cardContent: @Composable (Modifier) -> Unit = { cardModifier ->
         Surface(
-            modifier = Modifier
+            modifier = cardModifier
+                .widthIn(max = effectiveSizeMode.maxWidthDp.dp)
                 .fillMaxWidth()
-                .widthIn(max = 440.dp)
+                .onSizeChanged { size ->
+                    if (size.width > 0 && size.height > 0) {
+                        onCardSizeChanged?.invoke(size.width, size.height)
+                    }
+                }
                 .clip(RoundedCornerShape(22.dp))
                 .border(1.dp, StanBorder, RoundedCornerShape(22.dp))
                 .clickable(
@@ -148,7 +159,11 @@ fun QuickDecisionPopupContent(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(
+                        horizontal = effectiveSizeMode.horizontalPaddingDp.dp,
+                        vertical = effectiveSizeMode.verticalPaddingDp.dp
+                    )
             ) {
                 // Header: red dot + "STAN" + close X button (matches v2 PDF page 5)
                 Row(
@@ -242,12 +257,12 @@ fun QuickDecisionPopupContent(
                         PrivateThumbnail(
                             uriString = record?.mediaStoreUri.orEmpty(),
                             isVideo = isVideo,
-                            isHidden = isPrivacyMode,
+                            isHidden = hideThumbnail,
                             contentDescription = if (isVideo) "Screen recording thumbnail" else "Screenshot thumbnail",
                             eyeIconSize = 16.dp,
                             showVideoDuration = isVideo,
                             modifier = Modifier
-                                .size(48.dp)
+                                .size(if (effectiveSizeMode.compactScale) 42.dp else 48.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .border(1.dp, StanBorder, RoundedCornerShape(10.dp))
                         )
@@ -477,6 +492,50 @@ fun QuickDecisionPopupContent(
                     }
                 }
             }
+        }
+    }
+
+    if (isOverlay || isDemoPreview) {
+        Box(modifier = modifier.wrapContentSize()) {
+            cardContent(Modifier)
+        }
+    } else {
+        val density = LocalDensity.current
+        BoxWithConstraints(
+            modifier = modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+        ) {
+            val containerW = constraints.maxWidth
+            val containerH = constraints.maxHeight
+            val edgeMarginPx = with(density) { PopupPositionMath.EDGE_MARGIN_DP.dp.roundToPx() }
+            val clearancePx = with(density) { PopupPositionMath.SCREENSHOT_PREVIEW_CLEARANCE_DP.dp.roundToPx() }
+            var cardW by remember { mutableIntStateOf(containerW) }
+            var cardH by remember { mutableIntStateOf(with(density) { 320.dp.roundToPx() }) }
+            val layout = PopupPositionMath.computeLayout(
+                screenWidthPx = containerW,
+                screenHeightPx = containerH,
+                topInsetPx = 0,
+                bottomInsetPx = 0,
+                cardWidthPx = cardW,
+                cardHeightPx = cardH,
+                fractionX = effectivePosition.fractionX,
+                fractionY = effectivePosition.fractionY,
+                avoidSystemScreenshotPreview = effectivePosition.avoidSystemScreenshotPreview,
+                screenshotPreviewClearancePx = clearancePx,
+                edgeMarginPx = edgeMarginPx
+            )
+            cardContent(
+                Modifier
+                    .offset { IntOffset(layout.leftPx, layout.topPx) }
+                    .onSizeChanged {
+                        if (it.width > 0 && it.height > 0) {
+                            cardW = it.width
+                            cardH = it.height
+                        }
+                    }
+            )
         }
     }
 }

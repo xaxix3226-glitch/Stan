@@ -86,6 +86,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.AfterSavingCropMode
 import com.example.data.PopupPreset
 import com.example.data.ScreenshotRecord
 import com.example.data.ScreenshotStatus
@@ -93,6 +94,7 @@ import com.example.data.StanDatabase
 import com.example.data.StanPreferences
 import com.example.data.canOfferEditInPopup
 import com.example.detection.StanLogger
+import com.example.security.PinLockManager
 import com.example.ui.theme.StanBackground
 import com.example.ui.theme.StanBorder
 import com.example.ui.theme.StanRed
@@ -157,6 +159,7 @@ class EditScreenshotActivity : ComponentActivity() {
     private var fromPopup: Boolean = false
     private var fromOverlay: Boolean = false
     private var savedSuccessfully: Boolean = false
+    private var queueAdvancedForSave: Boolean = false
     private lateinit var prefs: StanPreferences
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -180,13 +183,16 @@ class EditScreenshotActivity : ComponentActivity() {
                 val context = LocalContext.current
                 val stanPrefs = remember { StanPreferences(context) }
                 val isPrivacyMode by stanPrefs.privacyModeFlow.collectAsState()
+                val pinState by PinLockManager.stateFlow.collectAsState()
+                val protectWindow = isPrivacyMode || pinState.isPinEnabled
                 val allPresets by stanPrefs.popupPresetsFlow.collectAsState()
+                val afterSavingCropMode by stanPrefs.afterSavingCropModeFlow.collectAsState()
 
-                LaunchedEffect(isPrivacyMode) {
+                LaunchedEffect(protectWindow) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        setRecentsScreenshotEnabled(!isPrivacyMode)
+                        setRecentsScreenshotEnabled(!protectWindow)
                     } else {
-                        if (isPrivacyMode) {
+                        if (protectWindow) {
                             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                         } else {
                             window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -197,12 +203,21 @@ class EditScreenshotActivity : ComponentActivity() {
                 EditScreenshotScreen(
                     recordId = recordId,
                     allPresets = allPresets,
+                    afterSavingCropMode = afterSavingCropMode,
                     onCancel = { returnToCaller(didSave = false) },
-                    onSavedComplete = { didUndo ->
+                    onSavedComplete = { didUndo, savedCroppedRecord ->
                         savedSuccessfully = true
                         prefs.clearPendingEditRecordId()
-                        if (!didUndo && fromPopup) {
+                        if (!didUndo && fromPopup && !queueAdvancedForSave) {
+                            queueAdvancedForSave = true
                             DecisionQueueManager.advanceQueue()
+                        }
+                        if (!didUndo && savedCroppedRecord != null &&
+                            savedCroppedRecord.status == ScreenshotStatus.WAITING_FOR_USER
+                        ) {
+                            // Option (b): show the timer pop-up for the cropped copy (no Edit button).
+                            QuickDecisionOverlayManager.primeRecord(savedCroppedRecord)
+                            QuickDecisionManager.showDecisionPopup(applicationContext, savedCroppedRecord.id)
                         } else if (didUndo && fromOverlay && !DecisionQueueManager.isEmpty()) {
                             QuickDecisionOverlayManager.show(applicationContext, "crop_undone")
                         }
@@ -211,7 +226,8 @@ class EditScreenshotActivity : ComponentActivity() {
                     onSaveSucceededBeforeUndo = {
                         savedSuccessfully = true
                         prefs.clearPendingEditRecordId()
-                        if (fromPopup) {
+                        if (fromPopup && !queueAdvancedForSave) {
+                            queueAdvancedForSave = true
                             DecisionQueueManager.advanceQueue()
                         }
                     }
@@ -247,8 +263,9 @@ private enum class DragHandle {
 private fun EditScreenshotScreen(
     recordId: Long,
     allPresets: List<PopupPreset>,
+    afterSavingCropMode: AfterSavingCropMode,
     onCancel: () -> Unit,
-    onSavedComplete: (didUndo: Boolean) -> Unit,
+    onSavedComplete: (didUndo: Boolean, savedCroppedRecord: ScreenshotRecord?) -> Unit,
     onSaveSucceededBeforeUndo: () -> Unit
 ) {
     val context = LocalContext.current
@@ -275,7 +292,7 @@ private fun EditScreenshotScreen(
     BackHandler {
         when {
             isSaving -> Unit
-            saveResult != null -> onSavedComplete(false)
+            saveResult != null -> onSavedComplete(false, saveResult?.newRecord)
             else -> onCancel()
         }
     }
@@ -343,7 +360,7 @@ private fun EditScreenshotScreen(
         // Undo window expired: delete original through existing deletion pipeline
         if (!isUndoing) {
             CropSaveManager.deleteOriginalAfterUndoWindow(context, result.originalBackup.id)
-            onSavedComplete(false)
+            onSavedComplete(false, result.newRecord)
         }
     }
 
@@ -357,7 +374,8 @@ private fun EditScreenshotScreen(
                     original = target,
                     cropRect = cropRect,
                     rotationDegrees = rotationDegrees,
-                    targetPreset = targetPreset
+                    targetPreset = targetPreset,
+                    afterSavingMode = afterSavingCropMode
                 )
                 isSaving = false
                 when (res) {
@@ -396,7 +414,7 @@ private fun EditScreenshotScreen(
         ) {
             IconButton(
                 onClick = {
-                    if (saveResult != null) onSavedComplete(false) else onCancel()
+                    if (saveResult != null) onSavedComplete(false, saveResult?.newRecord) else onCancel()
                 },
                 enabled = !isSaving,
                 modifier = Modifier
@@ -537,7 +555,7 @@ private fun EditScreenshotScreen(
                                             "Undone — original kept, cropped copy removed",
                                             Toast.LENGTH_SHORT
                                         ).show()
-                                        onSavedComplete(true)
+                                        onSavedComplete(true, null)
                                     }
                                 },
                                 modifier = Modifier
@@ -560,7 +578,7 @@ private fun EditScreenshotScreen(
                             }
 
                             Button(
-                                onClick = { onSavedComplete(false) },
+                                onClick = { onSavedComplete(false, currentSaveResult.newRecord) },
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
                                     .testTag("crop_done_btn"),
@@ -671,7 +689,14 @@ private fun EditScreenshotScreen(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Primary button: "SAVE CROP · DELETE ORIGINAL" (disabled until image changes)
+                    // Primary button matches Settings > Editing > "After saving a crop" (disabled until image changes)
+                    val primaryButtonLabel = remember(targetPreset, afterSavingCropMode) {
+                        if (targetPreset != null) {
+                            AfterSavingCropMode.KEEP.saveButtonLabel
+                        } else {
+                            afterSavingCropMode.saveButtonLabel
+                        }
+                    }
                     Button(
                         onClick = performSaveCrop,
                         enabled = hasChanges && !isSaving && previewBitmap != null,
@@ -697,7 +722,7 @@ private fun EditScreenshotScreen(
                             Text("SAVING…", fontSize = 14.sp, fontWeight = FontWeight.Bold)
                         } else {
                             Text(
-                                text = "SAVE CROP · DELETE ORIGINAL",
+                                text = primaryButtonLabel,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 letterSpacing = 0.5.sp
@@ -707,7 +732,7 @@ private fun EditScreenshotScreen(
 
                     Spacer(modifier = Modifier.height(6.dp))
 
-                    // Small "Change" link under Save button to choose timer from the 8 slots instead of Kept
+                    // Small "Change" link under Save button to override timer from the 8 slots
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center,
@@ -718,7 +743,13 @@ private fun EditScreenshotScreen(
                             .padding(horizontal = 12.dp)
                             .testTag("edit_change_retention_link")
                     ) {
-                        val chosenLabel = targetPreset?.let { "Deletes after ${it.buttonLabel}." } ?: "Cropped copy is kept."
+                        val chosenLabel = targetPreset?.let {
+                            "Deletes after ${it.buttonLabel}."
+                        } ?: when (afterSavingCropMode) {
+                            AfterSavingCropMode.KEEP -> "Cropped copy is kept."
+                            AfterSavingCropMode.ASK_FOR_TIMER -> "You'll pick a timer after saving."
+                            AfterSavingCropMode.DEFAULT_TIMER -> "Uses your default timer."
+                        }
                         Text(
                             text = "$chosenLabel ",
                             fontSize = 12.sp,

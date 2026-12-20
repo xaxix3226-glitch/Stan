@@ -30,6 +30,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
@@ -47,6 +48,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -73,6 +75,7 @@ import com.example.data.RetentionType
 import com.example.data.ScreenshotRecord
 import com.example.data.ScreenshotStatus
 import com.example.data.isVideo
+import com.example.security.PinLockManager
 import com.example.ui.components.PrivateThumbnail
 import com.example.ui.theme.StanBorder
 import com.example.ui.theme.StanRed
@@ -95,9 +98,13 @@ fun CaptureViewerScreen(
     onCustomRetention: (Long, Long, String) -> Unit,
     onKeep: (Long) -> Unit,
     onDeleteNow: (ScreenshotRecord) -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onRequirePinUnlock: (() -> Unit) -> Unit = { action -> action() }
 ) {
     val context = LocalContext.current
+    val pinState by PinLockManager.stateFlow.collectAsState()
+    val pinLocked = pinState.requiresUnlock
+
     var showMenu by remember { mutableStateOf(false) }
     var isPeeking by remember(record.id) { mutableStateOf(false) }
     var allowVideoPlaybackWhileHidden by remember(record.id) { mutableStateOf(false) }
@@ -106,9 +113,15 @@ fun CaptureViewerScreen(
         popupPresets.filter { it.isMainSlot || it.enabled }
     }
 
-    BackHandler { onBack() }
+    val exitViewer: () -> Unit = {
+        PinLockManager.consumeSingleActionIfAlwaysAsk()
+        onBack()
+    }
 
-    val effectivelyHidden = isPrivacyMode && !isPeeking && !(record.isVideo && allowVideoPlaybackWhileHidden)
+    BackHandler { exitViewer() }
+
+    val isProtected = isPrivacyMode || pinLocked
+    val effectivelyHidden = pinLocked || (isPrivacyMode && !isPeeking && !(record.isVideo && allowVideoPlaybackWhileHidden))
 
     Column(
         modifier = Modifier
@@ -127,7 +140,7 @@ fun CaptureViewerScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(
-                onClick = onBack,
+                onClick = exitViewer,
                 modifier = Modifier
                     .size(48.dp)
                     .testTag("viewer_back_btn")
@@ -164,15 +177,21 @@ fun CaptureViewerScreen(
             }
 
             IconButton(
-                onClick = onTogglePrivacyMode,
+                onClick = {
+                    if (pinLocked) {
+                        onRequirePinUnlock { onTogglePrivacyMode() }
+                    } else {
+                        onTogglePrivacyMode()
+                    }
+                },
                 modifier = Modifier
                     .size(48.dp)
                     .testTag("viewer_privacy_toggle_btn")
             ) {
                 Icon(
-                    imageVector = if (isPrivacyMode) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                    contentDescription = if (isPrivacyMode) "Show previews" else "Hide previews",
-                    tint = if (isPrivacyMode) StanRedLight else Color.White
+                    imageVector = if (isProtected) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                    contentDescription = if (isProtected) "Show previews" else "Hide previews",
+                    tint = if (isProtected) StanRedLight else Color.White
                 )
             }
 
@@ -239,7 +258,7 @@ fun CaptureViewerScreen(
                             onClick = {
                                 showMenu = false
                                 onDeleteNow(record)
-                                onBack()
+                                exitViewer()
                             }
                         )
                     }
@@ -258,16 +277,35 @@ fun CaptureViewerScreen(
                 VideoViewerContent(
                     record = record,
                     isPrivacyMode = isPrivacyMode,
+                    pinLocked = pinLocked,
                     isHidden = effectivelyHidden,
-                    onPeekChange = { isPeeking = it },
-                    onPlayVideoUnmasked = { allowVideoPlaybackWhileHidden = true }
+                    onPeekChange = { next ->
+                        if (next && PinLockManager.requiresUnlock(context)) {
+                            onRequirePinUnlock { }
+                        } else {
+                            isPeeking = next
+                        }
+                    },
+                    onPlayVideoUnmasked = {
+                        onRequirePinUnlock {
+                            allowVideoPlaybackWhileHidden = true
+                        }
+                    }
                 )
             } else {
                 ImageViewerContent(
                     record = record,
                     isPrivacyMode = isPrivacyMode,
+                    pinLocked = pinLocked,
                     isPeeking = isPeeking,
-                    onPeekChange = { isPeeking = it }
+                    onPeekChange = { next ->
+                        if (next && PinLockManager.requiresUnlock(context)) {
+                            onRequirePinUnlock { }
+                        } else {
+                            isPeeking = next
+                        }
+                    },
+                    onUnlockRequest = { onRequirePinUnlock { } }
                 )
             }
         }
@@ -278,19 +316,25 @@ fun CaptureViewerScreen(
 private fun ImageViewerContent(
     record: ScreenshotRecord,
     isPrivacyMode: Boolean,
+    pinLocked: Boolean,
     isPeeking: Boolean,
-    onPeekChange: (Boolean) -> Unit
+    onPeekChange: (Boolean) -> Unit,
+    onUnlockRequest: () -> Unit
 ) {
     var scale by remember(record.id) { mutableFloatStateOf(1f) }
     var offset by remember(record.id) { mutableStateOf(Offset.Zero) }
 
-    val showPixelated = isPrivacyMode && !isPeeking
+    val showPixelated = pinLocked || (isPrivacyMode && !isPeeking)
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .then(
-                if (isPrivacyMode) {
+                if (pinLocked) {
+                    Modifier.pointerInput(record.id, pinLocked) {
+                        detectTapGestures(onTap = { onUnlockRequest() })
+                    }
+                } else if (isPrivacyMode) {
                     Modifier.pointerInput(record.id, isPrivacyMode) {
                         awaitEachGesture {
                             awaitFirstDown(requireUnconsumed = false)
@@ -348,7 +392,8 @@ private fun ImageViewerContent(
                 modifier = Modifier.fillMaxSize()
             )
             HoldToPeekPill(
-                label = "Hold to peek",
+                label = if (pinLocked) "Tap to unlock with PIN" else "Hold to peek",
+                isLocked = pinLocked,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(bottom = 28.dp)
@@ -375,6 +420,7 @@ private fun ImageViewerContent(
 private fun VideoViewerContent(
     record: ScreenshotRecord,
     isPrivacyMode: Boolean,
+    pinLocked: Boolean,
     isHidden: Boolean,
     onPeekChange: (Boolean) -> Unit,
     onPlayVideoUnmasked: () -> Unit
@@ -385,14 +431,18 @@ private fun VideoViewerContent(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(record.id, isPrivacyMode) {
-                    awaitEachGesture {
-                        awaitFirstDown(requireUnconsumed = false)
-                        onPeekChange(true)
-                        try {
-                            waitForUpOrCancellation()
-                        } finally {
-                            onPeekChange(false)
+                .pointerInput(record.id, isPrivacyMode, pinLocked) {
+                    if (pinLocked) {
+                        detectTapGestures(onTap = { onPlayVideoUnmasked() })
+                    } else {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            onPeekChange(true)
+                            try {
+                                waitForUpOrCancellation()
+                            } finally {
+                                onPeekChange(false)
+                            }
                         }
                     }
                 },
@@ -402,7 +452,7 @@ private fun VideoViewerContent(
                 uriString = record.mediaStoreUri,
                 isVideo = true,
                 isHidden = true,
-                contentDescription = "Video preview hidden — hold to peek",
+                contentDescription = if (pinLocked) "Video locked behind PIN" else "Video preview hidden — hold to peek",
                 thumbnailSizePx = 256,
                 eyeIconSize = 36.dp,
                 showVideoDuration = true,
@@ -417,7 +467,10 @@ private fun VideoViewerContent(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                HoldToPeekPill(label = "Hold to peek")
+                HoldToPeekPill(
+                    label = if (pinLocked) "Unlock with PIN to peek" else "Hold to peek",
+                    isLocked = pinLocked
+                )
                 Button(
                     onClick = onPlayVideoUnmasked,
                     colors = ButtonDefaults.buttonColors(
@@ -435,7 +488,11 @@ private fun VideoViewerContent(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Show & play video", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        if (pinLocked) "Unlock & play video" else "Show & play video",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
         }
@@ -501,6 +558,7 @@ private fun VideoViewerContent(
 @Composable
 private fun HoldToPeekPill(
     label: String,
+    isLocked: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -514,7 +572,7 @@ private fun HoldToPeekPill(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(
-                imageVector = Icons.Default.Visibility,
+                imageVector = if (isLocked) Icons.Default.Lock else Icons.Default.Visibility,
                 contentDescription = null,
                 tint = Color.White,
                 modifier = Modifier.size(16.dp)

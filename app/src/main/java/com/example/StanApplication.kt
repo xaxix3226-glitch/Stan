@@ -17,7 +17,8 @@ class StanApplication : Application() {
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
-                StanLogger.i("StanApplication", "Screen turned off; dismissing any active overlay")
+                StanLogger.i("StanApplication", "Screen turned off; locking previews & dismissing any active overlay")
+                com.example.security.PinLockManager.onScreenOff()
                 DecisionQueueManager.clearQueue()
                 QuickDecisionOverlayManager.forceDismiss(context, "screen_off")
             }
@@ -26,6 +27,9 @@ class StanApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+
+        // Initialize PIN lock state (always starts locked on cold start)
+        com.example.security.PinLockManager.ensureInitialized(this)
 
         // Failsafe: ensure no orphaned overlay can survive app start
         DecisionQueueManager.clearQueue()

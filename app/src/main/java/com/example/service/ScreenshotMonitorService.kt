@@ -41,6 +41,9 @@ class ScreenshotMonitorService : Service() {
             return
         }
 
+        // Pre-warm WindowManager + ComposeView so live screenshot pop-ups attach near-instantly
+        com.example.ui.QuickDecisionOverlayManager.preWarm(applicationContext)
+
         // Schedule OS-level background watchdogs and MediaStore trigger jobs
         StanWatchdogReceiver.scheduleNextWatchdog(this)
         StanJobService.scheduleJob(this)

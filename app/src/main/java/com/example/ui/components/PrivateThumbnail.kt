@@ -22,14 +22,17 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BrokenImage
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import com.example.security.PinLockManager
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -67,10 +70,13 @@ fun PrivateThumbnail(
     scrimAlpha: Float = 0.45f
 ) {
     val context = LocalContext.current
+    val pinState by PinLockManager.stateFlow.collectAsState()
+    val pinLocked = pinState.isPinEnabled && !pinState.isUnlocked
+    val effectiveHidden = isHidden || pinLocked
 
     val displayBitmap by produceState<ImageBitmap?>(
         initialValue = null,
-        keys = arrayOf<Any>(uriString, isVideo, isHidden, thumbnailSizePx)
+        keys = arrayOf<Any>(uriString, isVideo, effectiveHidden, thumbnailSizePx)
     ) {
         value = withContext(Dispatchers.IO) {
             val loaded = loadSmallMediaThumbnail(
@@ -81,7 +87,7 @@ fun PrivateThumbnail(
             ) ?: return@withContext null
 
             val prepared = ensureSoftwareBitmap(loaded)
-            val resultBitmap = if (isHidden) {
+            val resultBitmap = if (effectiveHidden) {
                 pixelateBitmap(prepared)
             } else {
                 prepared
@@ -111,10 +117,10 @@ fun PrivateThumbnail(
                 bitmap = bmp,
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
-                filterQuality = if (isHidden) FilterQuality.None else FilterQuality.Medium,
+                filterQuality = if (effectiveHidden) FilterQuality.None else FilterQuality.Medium,
                 modifier = Modifier.fillMaxSize()
             )
-        } else if (!isHidden) {
+        } else if (!effectiveHidden) {
             Icon(
                 imageVector = if (isVideo) Icons.Default.Videocam else Icons.Default.BrokenImage,
                 contentDescription = contentDescription,
@@ -123,7 +129,7 @@ fun PrivateThumbnail(
             )
         }
 
-        if (isHidden) {
+        if (effectiveHidden) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -132,8 +138,8 @@ fun PrivateThumbnail(
             ) {
                 if (showEyeIcon) {
                     Icon(
-                        imageVector = Icons.Default.VisibilityOff,
-                        contentDescription = "Preview hidden",
+                        imageVector = if (pinLocked) Icons.Default.Lock else Icons.Default.VisibilityOff,
+                        contentDescription = if (pinLocked) "Locked — enter PIN to view" else "Preview hidden",
                         tint = Color.White.copy(alpha = 0.88f),
                         modifier = Modifier.size(eyeIconSize)
                     )

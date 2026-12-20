@@ -21,6 +21,7 @@ import com.example.data.ScreenshotStatus
 import com.example.data.StanDatabase
 import com.example.data.StanPreferences
 import com.example.detection.StanLogger
+import com.example.security.PinLockManager
 import com.example.service.NotificationActionReceiver
 import com.example.service.StanNotificationHelper
 import com.example.ui.components.QuickDecisionPopupContent
@@ -50,12 +51,6 @@ class QuickDecisionActivity : ComponentActivity() {
 
         setContent {
             StanTheme {
-                BackHandler {
-                    DecisionQueueManager.clearQueue()
-                    if (!isFinishing && !isDestroyed) {
-                        finish()
-                    }
-                }
                 val context = LocalContext.current
                 val scope = rememberCoroutineScope()
                 val currentRecordId by DecisionQueueManager.activeRecordIdFlow.collectAsState()
@@ -63,12 +58,14 @@ class QuickDecisionActivity : ComponentActivity() {
                 val remainingQueueCount by DecisionQueueManager.queueCountFlow.collectAsState()
                 val stanPrefs = remember { StanPreferences(context) }
                 val isPrivacyMode by stanPrefs.privacyModeFlow.collectAsState()
+                val pinState by PinLockManager.stateFlow.collectAsState()
+                val protectWindow = isPrivacyMode || pinState.isPinEnabled
 
-                LaunchedEffect(isPrivacyMode) {
+                LaunchedEffect(protectWindow) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        setRecentsScreenshotEnabled(!isPrivacyMode)
+                        setRecentsScreenshotEnabled(!protectWindow)
                     } else {
-                        if (isPrivacyMode) {
+                        if (protectWindow) {
                             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                         } else {
                             window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -78,6 +75,31 @@ class QuickDecisionActivity : ComponentActivity() {
 
                 var record by remember { mutableStateOf<ScreenshotRecord?>(null) }
                 var hasInitialized by remember { mutableStateOf(false) }
+
+                val dismissPopup: () -> Unit = {
+                    val active = record
+                    if (active != null && active.createdByStan && active.status == ScreenshotStatus.WAITING_FOR_USER) {
+                        val appContext = context.applicationContext
+                        val targetId = active.id
+                        kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                            NotificationActionReceiver.applyRetentionDecision(
+                                context = appContext,
+                                recordId = targetId,
+                                retention = com.example.data.RetentionType.KEEP
+                            )
+                            StanNotificationHelper.cancelDecisionNotification(
+                                appContext,
+                                StanNotificationHelper.decisionNotificationId(targetId)
+                            )
+                        }
+                    }
+                    DecisionQueueManager.clearQueue()
+                    if (!isFinishing && !isDestroyed) {
+                        finish()
+                    }
+                }
+
+                BackHandler { dismissPopup() }
 
                 LaunchedEffect(currentRecordId, refreshTrigger) {
                     val id = currentRecordId
@@ -134,10 +156,7 @@ class QuickDecisionActivity : ComponentActivity() {
                             DecisionQueueManager.advanceQueue()
                         }
                     },
-                    onDismiss = {
-                        DecisionQueueManager.clearQueue()
-                        finish()
-                    }
+                    onDismiss = dismissPopup
                 )
             }
         }

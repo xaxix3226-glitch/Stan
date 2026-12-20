@@ -32,13 +32,20 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import android.content.Intent
+import android.widget.Toast
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Fingerprint
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.NotificationsOff
+import androidx.compose.material.icons.filled.OpenWith
 import androidx.compose.material.icons.filled.PauseCircle
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -50,6 +57,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -59,11 +68,15 @@ import androidx.compose.material3.TimePicker
 import androidx.compose.material3.TimePickerDefaults
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -75,15 +88,26 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.AfterSavingCropMode
 import com.example.data.CustomTimeUnit
+import com.example.data.HomeWaitingItemsMode
 import com.example.data.PermissionDiagnosis
 import com.example.data.StanPermissionManager
 import com.example.data.StanPreferences
+import androidx.fragment.app.FragmentActivity
 import com.example.detection.StanLogger
+import com.example.security.PinLockManager
+import com.example.security.PinUnlockTimeout
+import com.example.service.MonitoringNotificationHelper
+import com.example.service.MonitoringNotificationStatus
 import com.example.service.ScreenshotMonitorService
 import com.example.ui.PauseOption
+import com.example.ui.PopupPositionPreset
 import com.example.ui.QuickDecisionOverlayManager
 import com.example.ui.StanUiState
+import com.example.ui.components.BiometricAuthHelper
+import com.example.ui.components.PinDialogMode
+import com.example.ui.components.PinLockDialog
 import com.example.ui.components.PresetEditorDialog
 import com.example.ui.theme.StanBackground
 import com.example.ui.theme.StanBorder
@@ -117,6 +141,11 @@ fun SettingsScreen(
     onToggleDailyDigest: (Boolean) -> Unit,
     onSetDailyDigestTime: (Int, Int) -> Unit,
     onToggleDeletionConfirmation: (Boolean) -> Unit,
+    onSetAfterSavingCropMode: (AfterSavingCropMode) -> Unit,
+    onSetPopupPositionPreset: (PopupPositionPreset) -> Unit = {},
+    onSetPopupAvoidScreenshotPreview: (Boolean) -> Unit = {},
+    onOpenPositionDemo: () -> Unit = {},
+    onSetHomeWaitingItemsMode: (HomeWaitingItemsMode) -> Unit = {},
     onRequestStoragePermission: () -> Unit,
     onRefreshPermissions: () -> Unit,
     onImportExistingCaptures: () -> Unit
@@ -124,13 +153,44 @@ fun SettingsScreen(
     BackHandler(onBack = onBack)
 
     val context = LocalContext.current
+    val activity = context as? FragmentActivity
+    val lifecycleOwner = LocalLifecycleOwner.current
     val stanPrefs = remember(context) { StanPreferences(context) }
     val isServiceRunning by ScreenshotMonitorService.isRunningFlow.collectAsState()
     val isOverlayShowing by QuickDecisionOverlayManager.isOverlayShowingFlow.collectAsState()
+    val pinState by PinLockManager.stateFlow.collectAsState()
+    val biometricsAvailable = remember(context) { BiometricAuthHelper.canUseBiometrics(context) }
+    var activePinDialogMode by remember { mutableStateOf<PinDialogMode?>(null) }
     var showPauseMenu by remember { mutableStateOf(false) }
     var showPresetEditorDialog by remember { mutableStateOf(false) }
     var showDigestTimePicker by remember { mutableStateOf(false) }
+    var showHideMonitoringSheet by remember { mutableStateOf(false) }
+    var showOemKeepAliveDialog by remember { mutableStateOf(false) }
     var isDiagnosticsLogExpanded by remember { mutableStateOf(false) }
+
+    var monitoringNotifStatus by remember {
+        mutableStateOf(MonitoringNotificationHelper.getMonitoringChannelStatus(context))
+    }
+    var allNotifsDisabled by remember {
+        mutableStateOf(MonitoringNotificationHelper.areAllNotificationsDisabled(context))
+    }
+    var hideTipDismissed by remember {
+        mutableStateOf(stanPrefs.isHideMonitoringTipDismissed())
+    }
+    val isAggressiveOem = remember { MonitoringNotificationHelper.isAggressiveOem() }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                monitoringNotifStatus = MonitoringNotificationHelper.getMonitoringChannelStatus(context)
+                allNotifsDisabled = MonitoringNotificationHelper.areAllNotificationsDisabled(context)
+                hideTipDismissed = stanPrefs.isHideMonitoringTipDismissed()
+                onRefreshPermissions()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -286,6 +346,241 @@ fun SettingsScreen(
                                 }
                             }
                         }
+                    }
+                }
+
+                HorizontalDivider(color = StanBorder, thickness = 1.dp)
+
+                // Hide monitoring notification (reflects real system channel state)
+                val isNotifHidden = monitoringNotifStatus == MonitoringNotificationStatus.HIDDEN
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 56.dp)
+                        .clickable { showHideMonitoringSheet = true }
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .testTag("hide_monitoring_notification_row"),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.NotificationsOff,
+                            contentDescription = null,
+                            tint = if (isNotifHidden) StanSuccess else StanTextSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = "Hide monitoring notification",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = StanTextPrimary
+                            )
+                            Text(
+                                text = "Turn off 'Monitoring status' in Android settings",
+                                fontSize = 12.sp,
+                                color = StanTextMuted
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isNotifHidden) StanSuccess.copy(alpha = 0.16f) else StanSurfaceHighlight,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isNotifHidden) StanSuccess.copy(alpha = 0.45f) else StanBorder
+                        )
+                    ) {
+                        Text(
+                            text = monitoringNotifStatus.label,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isNotifHidden) StanSuccess else StanTextSecondary,
+                            modifier = Modifier
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                .testTag("monitoring_notification_status_badge")
+                        )
+                    }
+                }
+
+                // Android 13+ warning when ALL notifications are turned off
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && allNotifsDisabled) {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 12.dp)
+                            .testTag("all_notifications_disabled_warning"),
+                        color = StanSurfaceVariant,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, StanWarning.copy(alpha = 0.55f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.WarningAmber,
+                                contentDescription = null,
+                                tint = StanWarning,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Pop-up fallback alerts will also stop.",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = StanWarning
+                            )
+                        }
+                    }
+                }
+
+                // One-time battery tip after the user hides the monitoring notification
+                if (isNotifHidden && !hideTipDismissed) {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 12.dp)
+                            .testTag("hidden_monitoring_battery_tip"),
+                        color = StanSurfaceHighlight,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, StanBorder)
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Default.BatteryChargingFull,
+                                    contentDescription = null,
+                                    tint = StanRedLight,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "If monitoring stops on your phone, set Stan's battery to Unrestricted",
+                                    fontSize = 12.sp,
+                                    color = StanTextPrimary,
+                                    lineHeight = 17.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        MonitoringNotificationHelper.openBatteryOptimizationSettings(context)
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, StanRed.copy(alpha = 0.65f)),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = StanRedContainer,
+                                        contentColor = StanRedLight
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("open_battery_tip_btn")
+                                ) {
+                                    Text("Battery settings", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                                TextButton(
+                                    onClick = {
+                                        stanPrefs.setHideMonitoringTipDismissed(true)
+                                        hideTipDismissed = true
+                                    },
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Text("Got it", fontSize = 12.sp, color = StanTextSecondary)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (isAggressiveOem) {
+                    HorizontalDivider(color = StanBorder, thickness = 1.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clickable { showOemKeepAliveDialog = true }
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                            .testTag("oem_keep_stan_running_row"),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Keep Stan running",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = StanTextPrimary
+                            )
+                            Text(
+                                text = "Tips for ${MonitoringNotificationHelper.oemGuidance().brandName}",
+                                fontSize = 12.sp,
+                                color = StanTextMuted
+                            )
+                        }
+                        Text("Help", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = StanRedLight)
+                    }
+                }
+
+                HorizontalDivider(color = StanBorder, thickness = 1.dp)
+
+                // Self-check: Monitoring health (unaffected by hiding the notification)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp)
+                        .clickable(enabled = !isServiceRunning) {
+                            ScreenshotMonitorService.start(context)
+                        }
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .testTag("monitoring_health_row"),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .clip(CircleShape)
+                                .background(if (isServiceRunning) StanSuccess else StanRed)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = "Monitoring health",
+                                fontSize = 12.sp,
+                                color = StanTextMuted
+                            )
+                            Text(
+                                text = if (isServiceRunning) {
+                                    "Monitoring is running"
+                                } else {
+                                    "Monitoring stopped. Tap to restart"
+                                },
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isServiceRunning) StanSuccess else StanRedLight,
+                                modifier = Modifier.testTag("monitoring_health_text")
+                            )
+                        }
+                    }
+                    if (!isServiceRunning) {
+                        Text("Restart", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = StanRedLight)
                     }
                 }
             }
@@ -462,6 +757,103 @@ fun SettingsScreen(
                 }
             }
 
+            // CARD 2B: Pop-up position & placement demo
+            SettingsCard(
+                title = "Pop-up",
+                testTag = "settings_card_popup_position"
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        text = "Position",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = StanTextPrimary
+                    )
+                    Text(
+                        text = if (uiState.popupPositionConfig.preset == PopupPositionPreset.CUSTOM) {
+                            "Custom position (${uiState.popupPositionConfig.sizeMode.label})"
+                        } else {
+                            "${uiState.popupPositionConfig.preset.label} · ${uiState.popupPositionConfig.sizeMode.label}"
+                        },
+                        fontSize = 12.sp,
+                        color = StanTextMuted
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    val positionPresets = listOf(
+                        PopupPositionPreset.TOP,
+                        PopupPositionPreset.CENTER,
+                        PopupPositionPreset.BOTTOM
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        positionPresets.forEach { preset ->
+                            val selected = uiState.popupPositionConfig.preset == preset
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .border(
+                                        1.dp,
+                                        if (selected) StanRed else StanBorder,
+                                        RoundedCornerShape(14.dp)
+                                    )
+                                    .clickable { onSetPopupPositionPreset(preset) }
+                                    .testTag("popup_pos_${preset.key.lowercase()}"),
+                                color = if (selected) StanRedContainer else StanSurfaceHighlight
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = preset.label,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (selected) StanRedLight else StanTextSecondary
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    OutlinedButton(
+                        onClick = onOpenPositionDemo,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, StanRed.copy(alpha = 0.65f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = StanRedContainer,
+                            contentColor = StanRedLight
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("adjust_popup_position_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.OpenWith,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Adjust position", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                HorizontalDivider(color = StanBorder, thickness = 1.dp)
+
+                SettingToggleRow(
+                    title = "Avoid the system screenshot preview",
+                    subtitle = "Raise bottom pop-ups above Android's corner preview",
+                    checked = uiState.popupPositionConfig.avoidSystemScreenshotPreview,
+                    testTag = "toggle_avoid_screenshot_preview_switch",
+                    onCheckedChange = onSetPopupAvoidScreenshotPreview
+                )
+            }
+
             // CARD 3: Notifications (review alerts + optional Daily digest)
             SettingsCard(
                 title = "Notifications",
@@ -536,7 +928,7 @@ fun SettingsScreen(
                 }
             }
 
-            // CARD 4: Privacy (hide previews, confirm before Delete now)
+            // CARD 4: Privacy (hide previews, PIN lock, confirm before Delete now)
             SettingsCard(
                 title = "Privacy",
                 testTag = "settings_card_privacy"
@@ -552,12 +944,331 @@ fun SettingsScreen(
                 HorizontalDivider(color = StanBorder, thickness = 1.dp)
 
                 SettingToggleRow(
+                    title = "Require PIN to reveal",
+                    subtitle = "Lock peeks, viewer, video player & pop-up thumbnail",
+                    checked = pinState.isPinEnabled,
+                    testTag = "toggle_pin_lock_switch",
+                    onCheckedChange = { enable ->
+                        activePinDialogMode = if (enable) PinDialogMode.SETUP else PinDialogMode.DISABLE
+                    }
+                )
+
+                if (pinState.isPinEnabled) {
+                    HorizontalDivider(color = StanBorder, thickness = 1.dp)
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clickable { activePinDialogMode = PinDialogMode.CHANGE }
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                            .testTag("pin_change_row"),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = StanTextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column {
+                                Text(
+                                    text = "Change PIN",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = StanTextPrimary
+                                )
+                                Text(
+                                    text = "Update your 4–6 digit privacy PIN",
+                                    fontSize = 12.sp,
+                                    color = StanTextMuted
+                                )
+                            }
+                        }
+                        Text("Change", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = StanRedLight)
+                    }
+
+                    HorizontalDivider(color = StanBorder, thickness = 1.dp)
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                            Icon(
+                                imageVector = Icons.Default.Fingerprint,
+                                contentDescription = null,
+                                tint = if (biometricsAvailable) StanTextSecondary else StanTextMuted,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column {
+                                Text(
+                                    text = "Use fingerprint or face instead",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (biometricsAvailable) StanTextPrimary else StanTextSecondary
+                                )
+                                Text(
+                                    text = if (biometricsAvailable) {
+                                        "With your PIN as the fallback"
+                                    } else {
+                                        "Set up biometrics in Android Settings to enable"
+                                    },
+                                    fontSize = 12.sp,
+                                    color = StanTextMuted
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Switch(
+                            checked = biometricsAvailable && pinState.useBiometrics,
+                            onCheckedChange = { enabled ->
+                                PinLockManager.setUseBiometrics(context, enabled)
+                            },
+                            enabled = biometricsAvailable,
+                            modifier = Modifier.testTag("toggle_pin_biometrics_switch"),
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = StanRed,
+                                uncheckedThumbColor = StanTextSecondary,
+                                uncheckedTrackColor = StanSurfaceHighlight,
+                                uncheckedBorderColor = StanBorder
+                            )
+                        )
+                    }
+
+                    HorizontalDivider(color = StanBorder, thickness = 1.dp)
+
+                    Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                        Text(
+                            text = "Stay unlocked for",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = StanTextPrimary
+                        )
+                        Text(
+                            text = "Also re-locks when the app goes to background or screen turns off",
+                            fontSize = 12.sp,
+                            color = StanTextMuted
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            val timeoutChips = listOf(
+                                PinUnlockTimeout.SECONDS_30 to "30s",
+                                PinUnlockTimeout.MINUTE_1 to "1 min",
+                                PinUnlockTimeout.MINUTES_5 to "5 min",
+                                PinUnlockTimeout.ALWAYS_ASK to "Always ask"
+                            )
+                            timeoutChips.forEach { (timeout, label) ->
+                                val selected = pinState.unlockTimeout == timeout
+                                Surface(
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .border(
+                                            1.dp,
+                                            if (selected) StanRed else StanBorder,
+                                            RoundedCornerShape(14.dp)
+                                        )
+                                        .clickable { PinLockManager.setUnlockTimeout(context, timeout) }
+                                        .testTag("pin_timeout_${timeout.key}"),
+                                    color = if (selected) StanRedContainer else StanSurfaceHighlight
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (selected) StanRedLight else StanTextSecondary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = StanBorder, thickness = 1.dp)
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clickable {
+                                if (activity != null) {
+                                    BiometricAuthHelper.promptDeviceCredentialForReset(
+                                        activity = activity,
+                                        onSuccess = {
+                                            PinLockManager.resetPinAfterDeviceCredentialAuth(context)
+                                            Toast.makeText(
+                                                context,
+                                                "PIN reset after phone lock verification",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        },
+                                        onError = { msg ->
+                                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                        }
+                                    )
+                                }
+                            }
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                            .testTag("pin_forgot_row"),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Forgot PIN",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = StanTextPrimary
+                            )
+                            Text(
+                                text = "Reset only after verifying with your phone's screen lock",
+                                fontSize = 12.sp,
+                                color = StanTextMuted
+                            )
+                        }
+                        Text("Reset", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = StanRedLight)
+                    }
+                }
+
+                HorizontalDivider(color = StanBorder, thickness = 1.dp)
+
+                SettingToggleRow(
                     title = "Confirm before Delete now",
                     subtitle = "Ask for confirmation before immediate removal",
                     checked = uiState.showDeletionConfirmation,
                     testTag = "toggle_deletion_confirmation_switch",
                     onCheckedChange = onToggleDeletionConfirmation
                 )
+            }
+
+            // CARD: Home ("Show waiting items")
+            SettingsCard(
+                title = "Home",
+                testTag = "settings_card_home"
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                    Text(
+                        text = "Show waiting items",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = StanTextPrimary
+                    )
+                    Text(
+                        text = "Control whether the collapsed bar appears on Home",
+                        fontSize = 12.sp,
+                        color = StanTextMuted
+                    )
+                }
+
+                HomeWaitingItemsMode.entries.forEach { mode ->
+                    val isSelected = uiState.homeWaitingItemsMode == mode
+                    HorizontalDivider(color = StanBorder, thickness = 1.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clickable { onSetHomeWaitingItemsMode(mode) }
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .testTag("home_waiting_mode_${mode.key.lowercase()}"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = isSelected,
+                            onClick = { onSetHomeWaitingItemsMode(mode) },
+                            colors = RadioButtonDefaults.colors(
+                                selectedColor = StanRed,
+                                unselectedColor = StanTextMuted
+                            )
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = mode.label,
+                                fontSize = 14.sp,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (isSelected) StanTextPrimary else StanTextSecondary
+                            )
+                            Text(
+                                text = mode.description,
+                                fontSize = 12.sp,
+                                color = StanTextMuted
+                            )
+                        }
+                    }
+                }
+            }
+
+            // CARD: Editing ("After saving a crop")
+            SettingsCard(
+                title = "Editing",
+                testTag = "settings_card_editing"
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+                    Text(
+                        text = "After saving a crop",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = StanTextPrimary
+                    )
+                    Text(
+                        text = "What Stan does with the new cropped copy (the original is removed after 10s Undo)",
+                        fontSize = 12.sp,
+                        color = StanTextMuted
+                    )
+                }
+
+                AfterSavingCropMode.entries.forEach { mode ->
+                    val isSelected = uiState.afterSavingCropMode == mode
+                    HorizontalDivider(color = StanBorder, thickness = 1.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clickable { onSetAfterSavingCropMode(mode) }
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .testTag("after_saving_crop_${mode.key.lowercase()}"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = isSelected,
+                            onClick = { onSetAfterSavingCropMode(mode) },
+                            colors = RadioButtonDefaults.colors(
+                                selectedColor = StanRed,
+                                unselectedColor = StanTextMuted
+                            )
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = mode.label,
+                                fontSize = 14.sp,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (isSelected) StanTextPrimary else StanTextSecondary
+                            )
+                            Text(
+                                text = mode.description,
+                                fontSize = 12.sp,
+                                color = StanTextMuted
+                            )
+                        }
+                    }
+                }
             }
 
             // CARD 4: Access checklist (green or red dot per permission, with a Fix button)
@@ -852,6 +1563,149 @@ fun SettingsScreen(
             onSavePreset = onSavePopupPreset,
             onResetDefaults = onResetPopupPresets,
             onDismiss = { showPresetEditorDialog = false }
+        )
+    }
+
+    val pinMode = activePinDialogMode
+    if (pinMode != null) {
+        PinLockDialog(
+            mode = pinMode,
+            onDismiss = { activePinDialogMode = null },
+            onSuccess = {
+                activePinDialogMode = null
+                when (pinMode) {
+                    PinDialogMode.SETUP -> Toast.makeText(context, "PIN enabled", Toast.LENGTH_SHORT).show()
+                    PinDialogMode.CHANGE -> Toast.makeText(context, "PIN updated", Toast.LENGTH_SHORT).show()
+                    PinDialogMode.DISABLE -> Toast.makeText(context, "PIN turned off", Toast.LENGTH_SHORT).show()
+                    PinDialogMode.UNLOCK -> Unit
+                }
+            }
+        )
+    }
+
+    if (showHideMonitoringSheet) {
+        AlertDialog(
+            onDismissRequest = { showHideMonitoringSheet = false },
+            containerColor = StanSurface,
+            shape = RoundedCornerShape(20.dp),
+            title = {
+                Text(
+                    text = "Hide monitoring notification",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = StanTextPrimary
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Android needs a status notification while Stan watches for screenshots. You can hide it. Stan keeps working.",
+                        fontSize = 13.sp,
+                        color = StanTextSecondary,
+                        lineHeight = 19.sp
+                    )
+                    Surface(
+                        color = StanBackground,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, StanBorder)
+                    ) {
+                        Text(
+                            text = "Turn off 'Monitoring status' only. Leave the other Stan notifications on.",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = StanTextPrimary,
+                            lineHeight = 18.sp,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && allNotifsDisabled) {
+                        Text(
+                            text = "Pop-up fallback alerts will also stop while all Stan notifications are off.",
+                            fontSize = 12.sp,
+                            color = StanWarning
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showHideMonitoringSheet = false
+                        MonitoringNotificationHelper.openChannelSettings(context)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = StanRed,
+                        contentColor = Color.White
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("open_monitoring_channel_settings_btn")
+                ) {
+                    Text("Open notification settings", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showHideMonitoringSheet = false },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("Cancel", color = StanTextSecondary)
+                }
+            }
+        )
+    }
+
+    if (showOemKeepAliveDialog) {
+        val guidance = remember { MonitoringNotificationHelper.oemGuidance() }
+        AlertDialog(
+            onDismissRequest = { showOemKeepAliveDialog = false },
+            containerColor = StanSurface,
+            shape = RoundedCornerShape(20.dp),
+            title = {
+                Text(
+                    text = "Keep Stan running (${guidance.brandName})",
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = StanTextPrimary
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    guidance.steps.forEachIndexed { idx, step ->
+                        Text(
+                            text = "${idx + 1}. $step",
+                            fontSize = 13.sp,
+                            color = StanTextSecondary,
+                            lineHeight = 19.sp
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showOemKeepAliveDialog = false
+                        MonitoringNotificationHelper.openBatteryOptimizationSettings(context)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = StanRed,
+                        contentColor = Color.White
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("Battery settings", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showOemKeepAliveDialog = false },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("Close", color = StanTextSecondary)
+                }
+            }
         )
     }
 

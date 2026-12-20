@@ -54,10 +54,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -77,6 +81,8 @@ import com.example.data.isVideo
 import com.example.ui.CaptureListGroup
 import com.example.ui.StanUiState
 import com.example.ui.components.CountdownHelper
+import com.example.ui.components.HomeWaitingBarLogic
+import com.example.ui.components.HomeWaitingDecisionSection
 import com.example.ui.components.rememberSharedClockMillis
 import java.util.Locale
 import com.example.ui.theme.StanBackground
@@ -147,11 +153,39 @@ fun MainScreen(
     onBulkSetRetention: (RetentionType) -> Unit,
     onBulkCustomRetention: (Long, String) -> Unit,
     onBulkKeep: () -> Unit,
-    onBulkDeleteNow: () -> Unit
+    onBulkDeleteNow: () -> Unit,
+    onRequirePinUnlock: (() -> Unit) -> Unit = { action -> action() }
 ) {
     // Scheduled captures sorted soonest deletion first (includes both screenshots & recordings)
     val scheduledRecords = remember(allRecords) {
         filterRecordsForGroup(allRecords, CaptureListGroup.SCHEDULED)
+    }
+
+    // Waiting-for-decision captures (strictly WAITING_FOR_USER)
+    val waitingRecords = remember(allRecords) {
+        HomeWaitingBarLogic.filterWaiting(allRecords)
+    }
+    var isWaitingExpanded by remember { mutableStateOf(false) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                isWaitingExpanded = false
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    val showWaitingBar = HomeWaitingBarLogic.shouldShowBar(
+        waitingCount = waitingRecords.size,
+        mode = uiState.homeWaitingItemsMode
+    )
+    if (!showWaitingBar && isWaitingExpanded) {
+        isWaitingExpanded = false
     }
 
     val scheduledShotCount = remember(scheduledRecords) {
@@ -679,59 +713,27 @@ fun MainScreen(
                 }
             }
 
-            // Quick bar to open items awaiting user decision / failed deletion
-            if (uiState.toReviewCount > 0) {
-                item(key = "to_review_bar") {
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .border(1.dp, StanWarning.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
-                            .clickable { onOpenGroup(CaptureListGroup.TO_REVIEW) }
-                            .testTag("home_to_review_card"),
-                        color = StanSurfaceVariant
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(10.dp)
-                                        .clip(CircleShape)
-                                        .background(StanWarning)
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Text(
-                                    text = "${uiState.toReviewCount} waiting for review",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = StanTextPrimary
-                                )
+            // Collapsible "waiting for your decision" bar — completely absent when empty or set to Never
+            if (showWaitingBar) {
+                item(key = "waiting_decision_bar") {
+                    HomeWaitingDecisionSection(
+                        waitingRecords = waitingRecords,
+                        popupPresets = uiState.popupPresets,
+                        isPrivacyMode = uiState.isPrivacyModeEnabled,
+                        isExpanded = isWaitingExpanded,
+                        nowMs = nowMs,
+                        onToggleExpand = { isWaitingExpanded = !isWaitingExpanded },
+                        onApplyDecision = { recordId, retention, customMs, customKey ->
+                            if (retention == RetentionType.CUSTOM && customMs != null && customKey != null) {
+                                onCustomRetention(recordId, customMs, customKey)
+                            } else if (retention == RetentionType.KEEP) {
+                                onKeep(recordId)
+                            } else {
+                                onSetRetention(recordId, retention)
                             }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = "Review",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = StanWarning
-                                )
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                    contentDescription = null,
-                                    tint = StanWarning,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        }
-                    }
+                        },
+                        onRequirePinUnlock = onRequirePinUnlock
+                    )
                 }
             }
 

@@ -295,20 +295,92 @@ object CropSaveManager {
     }
 
     /**
+     * Resolves (status, retentionType, scheduledDeletionAt) for a newly saved cropped copy.
+     * Ensures ASK_FOR_TIMER never schedules auto-deletion until the user picks a timer.
+     */
+    fun resolveCroppedCopyRetention(
+        nowMs: Long,
+        afterSavingMode: com.example.data.AfterSavingCropMode,
+        defaultRetentionRule: String,
+        targetPreset: PopupPreset?
+    ): Triple<String, String, Long?> {
+        if (targetPreset != null) {
+            val (ret, durationMs, customKey) = targetPreset.resolveRetention()
+            return Triple(
+                ScreenshotStatus.SCHEDULED,
+                customKey ?: ret.name,
+                nowMs + durationMs
+            )
+        }
+        return when (afterSavingMode) {
+            com.example.data.AfterSavingCropMode.KEEP -> Triple(
+                ScreenshotStatus.KEEP,
+                RetentionType.KEEP.name,
+                null
+            )
+            com.example.data.AfterSavingCropMode.ASK_FOR_TIMER -> Triple(
+                ScreenshotStatus.WAITING_FOR_USER,
+                RetentionType.NONE.name,
+                null
+            )
+            com.example.data.AfterSavingCropMode.DEFAULT_TIMER -> {
+                val isCustomRule = defaultRetentionRule.startsWith("custom_", ignoreCase = true)
+                val customDurationMs = if (isCustomRule) {
+                    com.example.data.RetentionHelper.parseCustomDurationMs(defaultRetentionRule)
+                } else {
+                    null
+                }
+                val defaultRetention = RetentionType.fromString(defaultRetentionRule)
+                when {
+                    isCustomRule && customDurationMs != null && customDurationMs > 0L -> Triple(
+                        ScreenshotStatus.SCHEDULED,
+                        defaultRetentionRule,
+                        nowMs + customDurationMs
+                    )
+                    defaultRetention == RetentionType.KEEP -> Triple(
+                        ScreenshotStatus.KEEP,
+                        RetentionType.KEEP.name,
+                        null
+                    )
+                    defaultRetention == RetentionType.SKIP -> Triple(
+                        ScreenshotStatus.SKIPPED,
+                        RetentionType.SKIP.name,
+                        null
+                    )
+                    defaultRetentionRule != com.example.data.StanPreferences.DEFAULT_RULE_ASK &&
+                        defaultRetention.durationMs != null &&
+                        defaultRetention.durationMs > 0L -> Triple(
+                        ScreenshotStatus.SCHEDULED,
+                        defaultRetention.name,
+                        nowMs + defaultRetention.durationMs
+                    )
+                    // Default timer is "Ask me" — wait safely without auto-deletion.
+                    else -> Triple(
+                        ScreenshotStatus.WAITING_FOR_USER,
+                        RetentionType.NONE.name,
+                        null
+                    )
+                }
+            }
+        }
+    }
+
+    /**
      * Writes the cropped image as a NEW MediaStore file (same RELATIVE_PATH, IS_PENDING while writing,
-     * same format or PNG), inserts its Room record FIRST with createdByStan = true (status KEEP by
-     * default or chosen timer slot), and ONLY after the write succeeds schedules the original for
-     * deletion in 10 seconds so Undo can cancel it.
+     * same format or PNG), inserts its Room record FIRST with createdByStan = true, and ONLY after
+     * the write succeeds schedules the original for deletion in 10 seconds so Undo can cancel it.
      */
     suspend fun saveCroppedCopy(
         context: Context,
         original: ScreenshotRecord,
         cropRect: CropRectNorm,
         rotationDegrees: Int,
-        targetPreset: PopupPreset? // null = Keep
+        targetPreset: PopupPreset?,
+        afterSavingMode: com.example.data.AfterSavingCropMode = com.example.data.StanPreferences(context).getAfterSavingCropMode()
     ): CropSaveResult = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         val dao = StanDatabase.getDatabase(context).screenshotDao()
+        val prefs = com.example.data.StanPreferences(context)
         var insertedMediaUri: Uri? = null
         var insertedDbId: Long = -1L
 
@@ -374,23 +446,16 @@ object CropSaveManager {
                 ?: return@withContext CropSaveResult.Failure("Couldn't create new file in gallery.")
             insertedMediaUri = newUri
 
-            // 5. Determine target retention for the new cropped copy (defaults to KEEP)
-            val newStatus: String
-            val newRetentionName: String
-            val newScheduledAt: Long?
-            if (targetPreset == null) {
-                newStatus = ScreenshotStatus.KEEP
-                newRetentionName = RetentionType.KEEP.name
-                newScheduledAt = null
-            } else {
-                val (ret, durationMs, customKey) = targetPreset.resolveRetention()
-                newStatus = ScreenshotStatus.SCHEDULED
-                newRetentionName = customKey ?: ret.name
-                newScheduledAt = now + durationMs
-            }
+            // 5. Determine target retention for the new cropped copy from setting (or explicit override)
+            val (newStatus, newRetentionName, newScheduledAt) = resolveCroppedCopyRetention(
+                nowMs = now,
+                afterSavingMode = afterSavingMode,
+                defaultRetentionRule = prefs.getDefaultRetentionRule(),
+                targetPreset = targetPreset
+            )
 
             // 6. IMPORTANT: Insert Room record BEFORE writing & finalizing IS_PENDING=0
-            // so MediaStore observers never show a pop-up or auto-schedule this Stan-created copy.
+            // so MediaStore observers never show a live pop-up or auto-schedule this Stan-created copy.
             val newRecord = ScreenshotRecord(
                 mediaStoreUri = newUri.toString(),
                 displayName = newDisplayName,

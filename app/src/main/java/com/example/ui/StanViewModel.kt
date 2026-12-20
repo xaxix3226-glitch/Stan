@@ -5,8 +5,10 @@ import android.net.Uri
 import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.AfterSavingCropMode
 import com.example.data.CleanedPeriodSummaryRow
 import com.example.data.CustomTimeUnit
+import com.example.data.HomeWaitingItemsMode
 import com.example.data.PermissionDiagnosis
 import com.example.data.PopupPreset
 import com.example.data.RetentionType
@@ -64,6 +66,7 @@ enum class PauseOption(val label: String) {
 
 data class StanUiState(
     val isSettingsOpen: Boolean = false,
+    val isPositionDemoOpen: Boolean = false,
     val isCleanedStatsOpen: Boolean = false,
     val cleanedPeriod: CleanedPeriod = CleanedPeriod.SEVEN_DAYS,
     val activeListGroup: CaptureListGroup? = null,
@@ -91,7 +94,10 @@ data class StanUiState(
     val bulkSelection: Set<Long> = emptySet(),
     val isBulkMode: Boolean = false,
     val isPrivacyModeEnabled: Boolean = true,
-    val popupPresets: List<PopupPreset> = emptyList()
+    val popupPresets: List<PopupPreset> = emptyList(),
+    val afterSavingCropMode: AfterSavingCropMode = AfterSavingCropMode.KEEP,
+    val popupPositionConfig: PopupPositionConfig = PopupPositionConfig.DEFAULT,
+    val homeWaitingItemsMode: HomeWaitingItemsMode = HomeWaitingItemsMode.ONLY_WHEN_ITEMS
 )
 
 class StanViewModel(application: Application) : AndroidViewModel(application) {
@@ -116,7 +122,10 @@ class StanViewModel(application: Application) : AndroidViewModel(application) {
             showDeletionConfirmation = preferences.isShowDeletionConfirmation(),
             isOnboardingCompleted = preferences.isOnboardingCompleted(),
             isPrivacyModeEnabled = preferences.isPrivacyModeEnabled(),
-            popupPresets = preferences.getPopupPresets()
+            popupPresets = preferences.getPopupPresets(),
+            afterSavingCropMode = preferences.getAfterSavingCropMode(),
+            popupPositionConfig = preferences.getPopupPositionConfig(),
+            homeWaitingItemsMode = preferences.getHomeWaitingItemsMode()
         )
     )
     val uiState: StateFlow<StanUiState> = _uiState.asStateFlow()
@@ -237,14 +246,75 @@ class StanViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.value = _uiState.value.copy(popupPresets = presets)
             }
         }
+
+        viewModelScope.launch {
+            preferences.afterSavingCropModeFlow.collect { mode ->
+                _uiState.value = _uiState.value.copy(afterSavingCropMode = mode)
+            }
+        }
+
+        viewModelScope.launch {
+            preferences.popupPositionFlow.collect { config ->
+                _uiState.value = _uiState.value.copy(popupPositionConfig = config)
+            }
+        }
+
+        viewModelScope.launch {
+            preferences.homeWaitingItemsModeFlow.collect { mode ->
+                _uiState.value = _uiState.value.copy(homeWaitingItemsMode = mode)
+            }
+        }
+    }
+
+    fun setHomeWaitingItemsMode(mode: HomeWaitingItemsMode) {
+        preferences.setHomeWaitingItemsMode(mode)
+        _uiState.value = _uiState.value.copy(homeWaitingItemsMode = mode)
     }
 
     fun openSettings() {
-        _uiState.value = _uiState.value.copy(isSettingsOpen = true, isCleanedStatsOpen = false)
+        _uiState.value = _uiState.value.copy(
+            isSettingsOpen = true,
+            isPositionDemoOpen = false,
+            isCleanedStatsOpen = false
+        )
     }
 
     fun closeSettings() {
-        _uiState.value = _uiState.value.copy(isSettingsOpen = false)
+        _uiState.value = _uiState.value.copy(isSettingsOpen = false, isPositionDemoOpen = false)
+    }
+
+    fun openPositionDemo() {
+        _uiState.value = _uiState.value.copy(isPositionDemoOpen = true)
+    }
+
+    fun closePositionDemo() {
+        _uiState.value = _uiState.value.copy(isPositionDemoOpen = false)
+    }
+
+    fun savePopupPositionConfig(config: PopupPositionConfig) {
+        preferences.savePopupPositionConfig(config)
+        _uiState.value = _uiState.value.copy(
+            popupPositionConfig = config,
+            isPositionDemoOpen = false
+        )
+    }
+
+    fun setPopupPositionPreset(preset: PopupPositionPreset) {
+        val current = _uiState.value.popupPositionConfig
+        val updated = current.copy(
+            preset = preset,
+            fractionX = preset.fractionX,
+            fractionY = preset.fractionY
+        )
+        preferences.savePopupPositionConfig(updated)
+        _uiState.value = _uiState.value.copy(popupPositionConfig = updated)
+    }
+
+    fun setPopupAvoidScreenshotPreview(avoid: Boolean) {
+        val current = _uiState.value.popupPositionConfig
+        val updated = current.copy(avoidSystemScreenshotPreview = avoid)
+        preferences.savePopupPositionConfig(updated)
+        _uiState.value = _uiState.value.copy(popupPositionConfig = updated)
     }
 
     fun openCleanedStats() {
@@ -467,6 +537,11 @@ class StanViewModel(application: Application) : AndroidViewModel(application) {
 
     fun togglePrivacyMode() {
         setPrivacyModeEnabled(!_uiState.value.isPrivacyModeEnabled)
+    }
+
+    fun setAfterSavingCropMode(mode: AfterSavingCropMode) {
+        preferences.setAfterSavingCropMode(mode)
+        _uiState.value = _uiState.value.copy(afterSavingCropMode = mode)
     }
 
     // Multi-select management

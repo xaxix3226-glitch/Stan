@@ -6,6 +6,61 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+enum class AfterSavingCropMode(
+    val key: String,
+    val label: String,
+    val description: String,
+    val saveButtonLabel: String
+) {
+    KEEP(
+        key = "KEEP",
+        label = "Keep it permanently",
+        description = "Save cropped copy as Kept",
+        saveButtonLabel = "SAVE CROP · DELETE ORIGINAL"
+    ),
+    ASK_FOR_TIMER(
+        key = "ASK_FOR_TIMER",
+        label = "Ask me for a timer",
+        description = "Show the timer pop-up again (no Edit button)",
+        saveButtonLabel = "SAVE CROP · CHOOSE TIMER"
+    ),
+    DEFAULT_TIMER(
+        key = "DEFAULT_TIMER",
+        label = "Use my default timer",
+        description = "Apply your Default timer automatically",
+        saveButtonLabel = "SAVE CROP · AUTO TIMER"
+    );
+
+    companion object {
+        fun fromKey(key: String?): AfterSavingCropMode {
+            return entries.firstOrNull { it.key.equals(key, ignoreCase = true) } ?: KEEP
+        }
+    }
+}
+
+enum class HomeWaitingItemsMode(
+    val key: String,
+    val label: String,
+    val description: String
+) {
+    ONLY_WHEN_ITEMS(
+        key = "ONLY_WHEN_ITEMS",
+        label = "Only when there are items",
+        description = "Show a slim collapsed bar on Home when captures are waiting"
+    ),
+    NEVER_ON_HOME(
+        key = "NEVER_ON_HOME",
+        label = "Never on Home",
+        description = "Hide the bar; waiting items remain reachable from the pop-up or notification"
+    );
+
+    companion object {
+        fun fromKey(key: String?): HomeWaitingItemsMode {
+            return entries.firstOrNull { it.key.equals(key, ignoreCase = true) } ?: ONLY_WHEN_ITEMS
+        }
+    }
+}
+
 class StanPreferences(context: Context) {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences("stan_preferences", Context.MODE_PRIVATE)
@@ -26,6 +81,14 @@ class StanPreferences(context: Context) {
         const val KEY_DAILY_DIGEST_HOUR = "key_daily_digest_hour"
         const val KEY_DAILY_DIGEST_MINUTE = "key_daily_digest_minute"
         const val KEY_DAILY_DIGEST_LAST_DAY = "key_daily_digest_last_day"
+        const val KEY_AFTER_SAVING_CROP = "key_after_saving_crop"
+        const val KEY_POPUP_POSITION_PRESET = "key_popup_position_preset"
+        const val KEY_POPUP_POSITION_X = "key_popup_position_x"
+        const val KEY_POPUP_POSITION_Y = "key_popup_position_y"
+        const val KEY_POPUP_SIZE_MODE = "key_popup_size_mode"
+        const val KEY_POPUP_AVOID_SCREENSHOT_PREVIEW = "key_popup_avoid_screenshot_preview"
+        const val KEY_HOME_WAITING_ITEMS_MODE = "key_home_waiting_items_mode"
+        const val KEY_HIDE_MONITORING_TIP_DISMISSED = "key_hide_monitoring_tip_dismissed"
 
         const val DEFAULT_DAILY_DIGEST_HOUR = 9
         const val DEFAULT_DAILY_DIGEST_MINUTE = 0
@@ -62,6 +125,15 @@ class StanPreferences(context: Context) {
 
     private val _privacyModeFlow = MutableStateFlow(isPrivacyModeEnabled())
     val privacyModeFlow: StateFlow<Boolean> = _privacyModeFlow.asStateFlow()
+
+    private val _afterSavingCropModeFlow = MutableStateFlow(getAfterSavingCropMode())
+    val afterSavingCropModeFlow: StateFlow<AfterSavingCropMode> = _afterSavingCropModeFlow.asStateFlow()
+
+    private val _popupPositionFlow = MutableStateFlow(getPopupPositionConfig())
+    val popupPositionFlow: StateFlow<com.example.ui.PopupPositionConfig> = _popupPositionFlow.asStateFlow()
+
+    private val _homeWaitingItemsModeFlow = MutableStateFlow(getHomeWaitingItemsMode())
+    val homeWaitingItemsModeFlow: StateFlow<HomeWaitingItemsMode> = _homeWaitingItemsModeFlow.asStateFlow()
 
     fun getPopupPresets(): List<PopupPreset> {
         return listOf(
@@ -215,5 +287,63 @@ class StanPreferences(context: Context) {
 
     fun setDailyDigestLastSentDay(dayKey: String) {
         prefs.edit().putString(KEY_DAILY_DIGEST_LAST_DAY, dayKey).apply()
+    }
+
+    fun getAfterSavingCropMode(): AfterSavingCropMode {
+        return AfterSavingCropMode.fromKey(prefs.getString(KEY_AFTER_SAVING_CROP, AfterSavingCropMode.KEEP.key))
+    }
+
+    fun setAfterSavingCropMode(mode: AfterSavingCropMode) {
+        prefs.edit().putString(KEY_AFTER_SAVING_CROP, mode.key).apply()
+        _afterSavingCropModeFlow.value = mode
+    }
+
+    fun getPopupPositionConfig(): com.example.ui.PopupPositionConfig {
+        val preset = com.example.ui.PopupPositionPreset.fromKey(
+            prefs.getString(KEY_POPUP_POSITION_PRESET, com.example.ui.PopupPositionPreset.TOP.key)
+        )
+        val fracX = prefs.getFloat(KEY_POPUP_POSITION_X, preset.fractionX).coerceIn(0f, 1f)
+        val fracY = prefs.getFloat(KEY_POPUP_POSITION_Y, preset.fractionY).coerceIn(0f, 1f)
+        val sizeMode = com.example.ui.PopupSizeMode.fromKey(
+            prefs.getString(KEY_POPUP_SIZE_MODE, com.example.ui.PopupSizeMode.NORMAL.key)
+        )
+        val avoid = prefs.getBoolean(KEY_POPUP_AVOID_SCREENSHOT_PREVIEW, true)
+        return com.example.ui.PopupPositionConfig(
+            preset = preset,
+            fractionX = fracX,
+            fractionY = fracY,
+            sizeMode = sizeMode,
+            avoidSystemScreenshotPreview = avoid
+        )
+    }
+
+    fun savePopupPositionConfig(config: com.example.ui.PopupPositionConfig) {
+        prefs.edit()
+            .putString(KEY_POPUP_POSITION_PRESET, config.preset.key)
+            .putFloat(KEY_POPUP_POSITION_X, config.fractionX.coerceIn(0f, 1f))
+            .putFloat(KEY_POPUP_POSITION_Y, config.fractionY.coerceIn(0f, 1f))
+            .putString(KEY_POPUP_SIZE_MODE, config.sizeMode.key)
+            .putBoolean(KEY_POPUP_AVOID_SCREENSHOT_PREVIEW, config.avoidSystemScreenshotPreview)
+            .apply()
+        _popupPositionFlow.value = config
+    }
+
+    fun getHomeWaitingItemsMode(): HomeWaitingItemsMode {
+        return HomeWaitingItemsMode.fromKey(
+            prefs.getString(KEY_HOME_WAITING_ITEMS_MODE, HomeWaitingItemsMode.ONLY_WHEN_ITEMS.key)
+        )
+    }
+
+    fun setHomeWaitingItemsMode(mode: HomeWaitingItemsMode) {
+        prefs.edit().putString(KEY_HOME_WAITING_ITEMS_MODE, mode.key).apply()
+        _homeWaitingItemsModeFlow.value = mode
+    }
+
+    fun isHideMonitoringTipDismissed(): Boolean {
+        return prefs.getBoolean(KEY_HIDE_MONITORING_TIP_DISMISSED, false)
+    }
+
+    fun setHideMonitoringTipDismissed(dismissed: Boolean) {
+        prefs.edit().putBoolean(KEY_HIDE_MONITORING_TIP_DISMISSED, dismissed).apply()
     }
 }
