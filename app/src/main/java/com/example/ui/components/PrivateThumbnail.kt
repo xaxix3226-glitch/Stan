@@ -70,7 +70,7 @@ fun PrivateThumbnail(
 
     val displayBitmap by produceState<ImageBitmap?>(
         initialValue = null,
-        keys = arrayOf(uriString, isVideo, isHidden, thumbnailSizePx)
+        keys = arrayOf<Any>(uriString, isVideo, isHidden, thumbnailSizePx)
     ) {
         value = withContext(Dispatchers.IO) {
             val loaded = loadSmallMediaThumbnail(
@@ -92,7 +92,7 @@ fun PrivateThumbnail(
 
     val videoDurationMs by produceState<Long?>(
         initialValue = if (isVideo) videoDurationCache.get(uriString) else null,
-        keys = arrayOf(uriString, isVideo, showVideoDuration)
+        keys = arrayOf<Any>(uriString, isVideo, showVideoDuration)
     ) {
         if (!isVideo || !showVideoDuration || uriString.isBlank()) {
             value = null
